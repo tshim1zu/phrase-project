@@ -111,3 +111,6 @@ tests/fixtures/*.json
 
 # nmf-prompt-generator (independent project)
 nmf-prompt-generator/
+
+# former submodule checkout (removed 6eac65b); not part of this repo
+webai/
