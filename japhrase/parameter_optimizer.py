@@ -331,3 +331,20 @@ class ParameterOptimizer:
 
 # 追加の import
 import math
+
+
+def recommend_params_by_scale(n_docs: int, total_chars: int) -> Tuple[int, int]:
+    """コーパス規模（文書数・総文字数）から (min_count, min_length) を返す。
+
+    規模が大きいほど値は単調に非減少する（小さな台本群で既定のままだと助詞が上位を占めるため、
+    規模に応じて min_length を上げ、偶然の一致を落とす min_count も上げる）。
+      min_count  = round(2*log10(総文字数) - 4)、下限2・上限15・文書数を超えない（ただし2以上）
+      min_length = int(log10(総文字数)) - 1、下限2・上限5
+    総文字数 1千→(2,2) / 1万→(4,3) / 10万→(6,4) / 100万→(8,5)。
+    """
+    chars = max(int(total_chars), 1)
+    docs = max(int(n_docs), 1)
+    lg = math.log10(chars)
+    min_count = max(2, min(15, round(2 * lg - 4), max(2, docs)))
+    min_length = max(2, min(5, int(lg) - 1))
+    return min_count, min_length
