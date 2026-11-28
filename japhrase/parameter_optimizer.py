@@ -11,6 +11,7 @@ from typing import List, Dict, Optional, Tuple
 import pandas as pd
 from collections import Counter
 import statistics
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +247,17 @@ class ParameterOptimizer:
                 f"min_count を {min_count} に調整"
             )
 
+        # 総文字数への連動（文書数が少なくても長いコーパスでは偶然の一致が増えるため下限を上げる）
+        scale_min, _ = recommend_params_by_scale(
+            text_chars.total_texts, text_chars.total_characters
+        )
+        if scale_min > min_count:
+            reasoning['min_count'] += (
+                f"。総文字数 {text_chars.total_characters} から、"
+                f"min_count の下限を {scale_min} に引き上げ"
+            )
+            min_count = scale_min
+
         return min_count
 
     def _recommend_max_length(
@@ -331,3 +343,21 @@ class ParameterOptimizer:
 
 # 追加の import
 import math
+
+
+def recommend_params_by_scale(n_docs: int, total_chars: int) -> Tuple[int, int]:
+    """コーパス規模（文書数・総文字数）から (min_count, min_length) を返す。
+
+    辞書も形態素解析も使わず、総文字数だけで偶然の一致の量を見積もる。
+      min_count  = clamp(round(2 + log2(total_chars / 5000)), 2, 15)
+                   （総文字数が2倍になるごとに +1。5千字で2、約3万字で4、約16万字で7、
+                     約4千万字で15 に達する）
+      min_length = 4（文書数が3以上）／3（文書数が1〜2）
+    どちらも total_chars に対して単調に非減少。入力が空・0以下は最小値 (2, 3) を返す。
+    """
+    chars = max(int(total_chars), 1)
+    docs = max(int(n_docs), 0)
+    min_count = int(round(2 + math.log2(chars / 5000.0)))
+    min_count = max(2, min(15, min_count))
+    min_length = 4 if docs >= 3 else 3
+    return min_count, min_length
