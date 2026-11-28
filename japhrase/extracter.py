@@ -164,6 +164,8 @@ class PhraseExtracter:
         pmi_weight=1.0,
         entropy_weight=1.0,
         lang="ja",
+        short_kana_penalty=3.0,
+        doc_freq=True,
     ):
         """
         Parameters:
@@ -187,6 +189,11 @@ class PhraseExtracter:
             pmi_weight (float): PMIの重み係数
             entropy_weight (float): エントロピーの重み係数
             lang (str): 言語 ('ja' or 'en')。'en' では単語レベルN-gramに切り替わる
+            short_kana_penalty (float): ひらがなだけの短い連なり（助詞・接続・活用語尾の断片に
+                なりやすい）の順位スコアから引く量。1〜2字は全量、3字は半量、4字以上は引かない。
+                辞書・形態素解析を使わず、文字種と長さだけで判定する。0 で無効（従来動作）。
+            doc_freq (bool): True なら結果に docfreq 列（そのフレーズを含む入力要素＝文書の数）を足す。
+                決め台詞（複数文書に出る）とテーマ語（1文書に集中）の切り分けに使う。
         """
         from .tokenizers import get_tokenizer
         self._tokenizer = get_tokenizer(lang)
@@ -211,6 +218,28 @@ class PhraseExtracter:
         self.use_branching_entropy = use_branching_entropy
         self.pmi_weight = pmi_weight
         self.entropy_weight = entropy_weight
+        self.short_kana_penalty = short_kana_penalty
+        self.doc_freq = doc_freq
+
+    @staticmethod
+    def _is_hiragana_only(text: str) -> bool:
+        """ひらがな（と長音・繰り返し記号）だけで構成されているか。"""
+        return bool(text) and all(
+            "\u3041" <= c <= "\u309f" or c == "\u30fc" for c in text
+        )
+
+    def _kana_fragment_penalty(self, phrase: str) -> float:
+        """ひらがなだけの短い連なりへの減点量（辞書なし。文字種×長さのみ）。
+
+        漢字・カタカナを含まない1〜3字は、『から』『では』『った』のような助詞・接続・活用語尾の
+        断片であることが圧倒的に多く、決め台詞や語としては価値が低い。
+        """
+        if self.short_kana_penalty <= 0 or self.lang.lower().strip() != "ja":
+            return 0.0
+        n = len(phrase)
+        if n > 3 or not self._is_hiragana_only(phrase):
+            return 0.0
+        return self.short_kana_penalty * (1.0 if n <= 2 else 0.5)
 
     def make_ngrampieces(self, sentences: List[str]) -> List[str]:
         """文章リストからN-gramフレーズを生成
@@ -465,6 +494,9 @@ class PhraseExtracter:
         # 分岐エントロピーを適用
         if self.use_branching_entropy and "boundary_score" in df.columns:
             base_score = base_score * (1 + self.entropy_weight * df["boundary_score"])
+
+        if self.short_kana_penalty > 0:
+            base_score = base_score - df[self.clm_seqchar].astype(str).map(self._kana_fragment_penalty)
 
         df[self.clm_sc] = base_score
 
@@ -730,10 +762,31 @@ class PhraseExtracter:
         if self.threshold_originality > 0:
             df_tmp = self.remove_similar(df_tmp)
 
+        if self.doc_freq and len(df_tmp):
+            df_tmp = self._add_doc_freq(df_tmp, sentences)
+
         if self.verbose >= 1:
             logger.info(f"抽出完了: {len(df_tmp)}個のフレーズを検出しました")
 
         return df_tmp
+
+    def _add_doc_freq(self, df: pd.DataFrame, documents) -> pd.DataFrame:
+        """各フレーズを含む入力要素（文書）の数を docfreq 列に足す。"""
+        if self.lang.lower().strip() != "ja":
+            return df
+        tok = self._tokenizer
+        doc_sentences = []
+        for doc in documents:
+            text = str(doc)
+            for delim in ["\r", "。", "．"]:
+                text = text.replace(delim, "\n")
+            doc_sentences.append([tok.clean(x, self.removes) for x in text.split("\n") if x])
+        counts = []
+        for phrase in df[self.clm_seqchar].astype(str):
+            counts.append(sum(1 for sents in doc_sentences if any(phrase in x for x in sents)))
+        df = df.copy()
+        df["docfreq"] = counts
+        return df
 
     def count_phrases(self, sentences: List[str]) -> Counter:
         """Count phrases from sentences without applying min_count."""
