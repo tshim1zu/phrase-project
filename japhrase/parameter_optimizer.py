@@ -355,6 +355,11 @@ def recommend_params_by_scale(n_docs: int, total_chars: int) -> Tuple[int, int]:
       min_length = 4（文書数が3以上）／3（文書数が1〜2）
     どちらも total_chars に対して単調に非減少。入力が空・0以下は最小値 (2, 3) を返す。
     """
+    # 参考（退避枝 local-unpushed-20261128 の 25d0333 の別式との比較, 2026-11-28）:
+    #   min_count=round(2*log10(chars)-4)・min_length=int(log10(chars))-1(2〜5)。
+    #   採用しなかった理由: min_length が総文字数で5まで上がり長い語を落としやすい／式が log10 で説明しにくい。
+    #   取り込む価値のある点: 「文書数を超える min_count は意味がない」ので min_count の上限を max(2, 文書数) にする案。
+    #   未採用（1文書に複数回出る語を落とすため）。必要になったらここで評価する。
     chars = max(int(total_chars), 1)
     docs = max(int(n_docs), 0)
     min_count = int(round(2 + math.log2(chars / 5000.0)))
