@@ -419,7 +419,10 @@ class PhraseExtracter:
         Returns:
             Dict[phrase: (left_entropy, right_entropy, boundary_score)]
         """
-        if not phrases or not sentences:
+        # 修正(2026-11-29): `not sentences` は sentences が numpy 配列のとき
+        # ValueError(真偽値が曖昧)になった。extract(list) で use_branching_entropy=True の
+        # 経路で再現。長さで空判定する。
+        if not phrases or len(sentences) == 0:
             return {}
 
         # テキストを結合（文境界には偽の隣接文字を作らないよう番兵を挟む）
