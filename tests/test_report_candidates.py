@@ -302,5 +302,46 @@ class ReportCandidates(unittest.TestCase):
         self.assertEqual(whole["comparison_scope"]["outside_selected_ranges"], "none")
 
 
+    def test_sentence_mode_catches_local_sentence_without_exposing_it(self):
+        reports = [OTHER * 3 + COPY, ("別の材料の構造を調べてからその表を示した。" * 4) + COPY]
+        self.assertEqual(tool.scan(reports)["candidates"], [])
+        with patch.object(tool, "read_text", side_effect=reports), contextlib.redirect_stdout(
+            io.StringIO()
+        ) as out:
+            self.assertEqual(tool.main(["--pair", "R01", "R02", "--sentences", "a", "b"]), 0)
+        outcome = json.loads(out.getvalue())
+        self.assertEqual(outcome["comparison_unit"], "sentence")
+        self.assertEqual(len(outcome["candidates"]), 1)
+        self.assertEqual(outcome["candidates"][0]["lines"], [1, 1])
+        self.assertEqual(outcome["candidates"][0]["distance"], 0)
+        self.assertNotIn(COPY, out.getvalue())
+
+    def test_sentence_mode_keeps_exclusions_quotes_and_short_fragments_out(self):
+        template = "観察した事柄は資料を出典とともに添付して所定の用紙で提出してください。"
+        left = OTHER + "短い。" + template + "\n> " + COPY
+        right = COPY + "短い。" + template + "\n> " + OTHER
+        result = tool.scan([left, right], threshold=1, pair=("R01", "R02"), sentences=True,
+                           exclusions=[template])
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["not_assessed"], [])
+
+    def test_sentence_mode_requires_one_pair_and_reports_unit_cap(self):
+        reports = [((COPY + OTHER) * 2 + "\n") * 16, COPY]
+        with patch.object(tool, "read_text", side_effect=reports), contextlib.redirect_stdout(
+            io.StringIO()
+        ) as out:
+            self.assertEqual(tool.main(["--pair", "R01", "R02", "--sentences", "a", "b"]), 2)
+        result = json.loads(out.getvalue())
+        self.assertIn({"id": "R01", "reason": "sentence_unit_limit"}, result["not_assessed"])
+        self.assertEqual(len(result["candidates"]), 30)
+        for opts in ([], ["--pair", "R01", "R02", "--join-adjacent"]):
+            with patch.object(tool, "read_text") as read, contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(tool.main(["--sentences", *opts, "a", "b"]), 2)
+                read.assert_not_called()
+                self.assertEqual(json.loads(out.getvalue())["not_assessed"], [
+                    {"reason": "invalid_sentence_mode"},
+                ])
+
+
 if __name__ == "__main__":
     unittest.main()
