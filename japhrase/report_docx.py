@@ -1,0 +1,154 @@
+"""Compare local Word body paragraphs without saving plaintext or opening Word.
+
+python -m japhrase.report_docx --threshold .90 --work-windows 100 A.docx B.docx
+Only plain transitional .docx body paragraphs are supported. Paragraphs and
+manual line breaks become comparison lines; tabs become whitespace. Positions
+are extracted text lines, not page numbers. This is not a rendered-page audit.
+Headers/footers, notes, comments, tracked changes, tables, ruby, fields, drawings
+and hyperlinks are not compared: if present in the supported body/package
+checks the entire batch is declined. Metadata and style definitions are never
+compared. Verify any candidate locally in the original document.
+"""
+import argparse
+import io
+import json
+import math
+import os
+import stat
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+
+from . import report_all_pairs as pairs
+from . import report_candidates as core
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+CT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+DOC = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+MAX_PACKAGE = 8 * 1024 * 1024
+MAX_PART = 1024 * 1024
+
+
+class WordInput(ValueError):
+    pass
+
+
+def _xml(archive, name):
+    item = archive.getinfo(name)
+    if item.file_size > MAX_PART:
+        raise WordInput("docx_part_limit")
+    data = archive.read(item).decode("utf-8-sig")
+    if "<!DOCTYPE" in data or "<!ENTITY" in data:
+        raise WordInput("unsupported_docx_xml")
+    return ET.fromstring(data)
+
+
+def paragraphs(raw):
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        names = archive.namelist()
+        if len(names) > 256 or len(set(names)) != len(names):
+            raise WordInput("unsupported_docx_package")
+        if any(n.lower().startswith(("word/footnote", "word/endnote", "word/header",
+                                     "word/footer", "word/comment", "word/vbaproject"))
+               for n in names):
+            raise WordInput("unsupported_docx_parts")
+        types = _xml(archive, "[Content_Types].xml")
+        rels = _xml(archive, "_rels/.rels")
+        mains = [x for x in types.findall(CT+"Override")
+                 if x.get("PartName") == "/word/document.xml"]
+        roots = [x for x in rels.findall(REL+"Relationship") if x.get("Type") == OFFICE]
+        if (types.tag != CT+"Types" or len(mains) != 1 or mains[0].get("ContentType") != DOC
+                or rels.tag != REL+"Relationships" or len(roots) != 1
+                or roots[0].get("TargetMode", "Internal") != "Internal"
+                or roots[0].get("Target") not in ("word/document.xml", "/word/document.xml")):
+            raise WordInput("not_supported_word_document")
+        doc = _xml(archive, "word/document.xml")
+    if doc.tag != W+"document" or [el.tag for el in doc] != [W+"body"]:
+        raise WordInput("unsupported_docx_structure")
+    body = doc[0]
+    if any(el.tag in {W+x for x in ("vanish", "webHidden", "specVanish", "ins", "del",
+                                      "moveFrom", "moveTo", "headerReference", "footerReference")}
+           or el.tag.endswith("PrChange") for el in body.iter()):
+        raise WordInput("unsupported_docx_markup")
+    lines = []
+    for par in body:
+        if par.tag == W+"sectPr":
+            continue
+        if par.tag != W+"p":
+            raise WordInput("unsupported_docx_body")
+        words = []
+        for run in par:
+            if run.tag in (W+"pPr", W+"proofErr", W+"bookmarkStart", W+"bookmarkEnd"):
+                continue
+            if run.tag != W+"r":
+                raise WordInput("unsupported_docx_paragraph")
+            for node in run:
+                if node.tag == W+"rPr":
+                    continue
+                if node.tag == W+"t" and not len(node):
+                    words.append(node.text or "")
+                elif node.tag in (W+"br", W+"cr"):
+                    words.append("\n")
+                elif node.tag == W+"tab":
+                    words.append("\t")
+                else:
+                    raise WordInput("unsupported_docx_run")
+        lines.append("".join(words))
+    text = "\n".join(lines)
+    if not text.strip() or len(text.encode("utf-8")) > core.MAX_BYTES:
+        raise WordInput("empty_or_oversize_docx_body")
+    return text
+
+
+def read_word(path, seen):
+    with open(path, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_PACKAGE:
+            raise WordInput("invalid_or_oversize_docx")
+        key = (info.st_dev, info.st_ino)
+        if info.st_ino and key in seen:
+            raise WordInput("duplicate_report_file")
+        seen.add(key)
+        raw = handle.read(MAX_PACKAGE+1)
+    if len(raw) > MAX_PACKAGE:
+        raise WordInput("invalid_or_oversize_docx")
+    return paragraphs(raw)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", nargs="+")
+    parser.add_argument("--threshold", type=float, default=.90)
+    parser.add_argument("--exclude", help="UTF-8 plain text, one template line per line")
+    parser.add_argument("--work-windows", type=int, default=1)
+    opts = parser.parse_args(argv)
+    result = pairs.new_result([])
+    position = "settings"
+    try:
+        plan = pairs.plan_pairs(len(opts.files))
+        result = pairs.new_result(plan)
+        if (not math.isfinite(opts.threshold) or not .5 <= opts.threshold <= 1
+                or not 1 <= opts.work_windows <= pairs.MAX_WORK_WINDOWS):
+            raise WordInput("invalid_settings")
+        reports, seen = [], set()
+        for i, path in enumerate(opts.files, 1):
+            position = f"R{i:02}"
+            reports.append(read_word(path, seen))
+        position = "exclusions"
+        exclude = core.read_text(opts.exclude).splitlines() if opts.exclude else ()
+        result = pairs.scan_pairs(reports, plan, threshold=opts.threshold, exclusions=exclude,
+                                  work_windows=opts.work_windows)
+    except WordInput as exc:
+        result["not_assessed"].append({"input": position, "reason": str(exc)})
+    except (ValueError, OSError, KeyError, ET.ParseError, zipfile.BadZipFile,
+            RuntimeError, NotImplementedError, EOFError, zlib.error):
+        result["not_assessed"].append({"input": position, "reason": "invalid_or_unreadable_docx_input"})
+    result["scope"] = "plain_body_paragraphs_and_manual_breaks_only"
+    print(json.dumps(result, ensure_ascii=False))
+    return 2 if result["remaining_pairs"] or result["not_assessed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
