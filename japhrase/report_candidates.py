@@ -32,6 +32,7 @@ import os
 import re
 import unicodedata
 from collections import Counter
+from functools import lru_cache
 from itertools import combinations
 
 from .similarity import SimilarityAnalyzer
@@ -47,6 +48,49 @@ MAX_CANDIDATES = 50
 
 def normalize(line):
     return "".join(unicodedata.normalize("NFC", line).casefold().split())
+
+
+@lru_cache(maxsize=MAX_CHARS)
+def _max_distance(longest, threshold):
+    """Use the same floating-point comparison as the unbounded scorer."""
+    lo, hi = 0, longest
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if 1 - mid / longest >= threshold:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _bounded_distance(a, b, cutoff):
+    """Exact distance through cutoff; otherwise return cutoff + 1."""
+    failure = cutoff + 1
+    previous = {j: j for j in range(min(len(b), cutoff) + 1)}
+    for i, char in enumerate(a, 1):
+        current = {0: i} if i <= cutoff else {}
+        for j in range(max(1, i - cutoff), min(len(b), i + cutoff) + 1):
+            value = min(previous.get(j, failure) + 1,
+                        current.get(j - 1, failure) + 1,
+                        previous.get(j - 1, failure) + (char != b[j - 1]))
+            if value <= cutoff:
+                current[j] = value
+        if not current:
+            return failure
+        previous = current
+    return previous.get(len(b), failure)
+
+
+def _select_scorer(threshold):
+    try:
+        import Levenshtein  # noqa: F401  preserve the native route when available
+    except ImportError:
+        def score(a, b):
+            longest = max(len(a), len(b))  # scan only passes non-empty units
+            distance = _bounded_distance(a, b, _max_distance(longest, threshold))
+            return 1 - distance / longest
+        return score
+    return SimilarityAnalyzer(method="levenshtein").similarity_levenshtein
 
 
 class InvalidPair(ValueError):
@@ -157,7 +201,7 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
         if not lines:
             notes.append({"id": tag, "reason": "no_eligible_lines"})
         documents.append((tag, lines))
-    analyzer = SimilarityAnalyzer(method="levenshtein")
+    score_similarity = _select_scorer(threshold)
     candidates = []
     cells = 0
     pairs = list(combinations((doc for doc in documents if doc[1]), 2))
@@ -222,7 +266,7 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
                     if cells + cost > MAX_CELLS:
                         return stop("work_limit", index, "partial" if ia or ib else "not_started")
                     cells += cost
-                    score = analyzer.similarity_levenshtein(a, b)
+                    score = score_similarity(a, b)
                 if score >= threshold:
                     candidate = {"pair": [left, right], "lines": [i, j],
                                  "distance": round((1 - score) * longest),
