@@ -128,7 +128,9 @@ def main(argv=None):
     parser.add_argument("--skip-unsupported", action="store_true",
                         help="compare readable body paragraphs; leave every pair involving unsupported markup unassessed")
     parser.add_argument("--mixed", action="store_true",
-                        help="also read .txt reports as UTF-8; keep one shared pair plan")
+                        help="also read .txt reports; keep one shared pair plan")
+    parser.add_argument("--text-encoding", choices=("utf-8-sig", "cp932"), default="utf-8-sig",
+                        help="encoding for all mixed .txt reports only; template remains UTF-8")
     opts = parser.parse_args(argv)
     result = pairs.new_result([])
     position = "settings"
@@ -136,7 +138,8 @@ def main(argv=None):
         plan = pairs.plan_pairs(len(opts.files))
         result = pairs.new_result(plan)
         if (not math.isfinite(opts.threshold) or not .5 <= opts.threshold <= 1
-                or not 1 <= opts.work_windows <= pairs.MAX_WORK_WINDOWS):
+                or not 1 <= opts.work_windows <= pairs.MAX_WORK_WINDOWS
+                or (not opts.mixed and opts.text_encoding != "utf-8-sig")):
             raise WordInput("invalid_settings")
         reports, ids, rejected, seen = [], [], [], {}
         for i, path in enumerate(opts.files, 1):
@@ -144,7 +147,8 @@ def main(argv=None):
             try:
                 suffix = Path(path).suffix.lower() if opts.mixed else ".docx"
                 if suffix == ".txt":
-                    report = core.read_text(path, identities=seen, position=position)
+                    report = core.read_text(path, identities=seen, position=position,
+                                            encoding=opts.text_encoding)
                 elif suffix == ".docx":
                     report = read_word(path, seen, position)
                 else:
@@ -192,7 +196,8 @@ def main(argv=None):
     except (ValueError, OSError, KeyError, ET.ParseError, zipfile.BadZipFile,
             RuntimeError, NotImplementedError, EOFError, zlib.error):
         result["not_assessed"].append({"input": position, "reason": "invalid_or_unreadable_docx_input"})
-    result["scope"] = ("utf8_plain_text_and_word_body_lines_only" if opts.mixed
+    result["scope"] = (("utf8_plain_text_and_word_body_lines_only" if opts.text_encoding == "utf-8-sig"
+                        else "cp932_plain_text_and_word_body_lines_only") if opts.mixed
                        else "plain_body_paragraphs_and_manual_breaks_only")
     print(json.dumps(result, ensure_ascii=False))
     return 2 if result["remaining_pairs"] or result["not_assessed"] else 0
