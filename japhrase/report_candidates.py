@@ -18,6 +18,8 @@ the eligible comparison units were examined or safely pruned, not the whole repo
 the original order to preserve report numbers and prevalence across the batch.
 With --pair, --line-range START:END START:END limits comparison to inclusive
 original line ranges in pair-argument order. Anything outside is not assessed.
+--sentences requires --pair and compares only 。-delimited sentence units (up to
+60 per selected report). It does not find arbitrary snippets within a sentence.
 NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
 punctuation and width are otherwise retained. Exclusions use exact normalized lines,
 plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
@@ -81,13 +83,23 @@ def select_line_ranges(pair, ranges):
     return chosen
 
 
+class InvalidSentenceMode(ValueError):
+    pass
+
+
+def check_sentence_mode(sentences, pair, join_adjacent):
+    if sentences and (pair is None or join_adjacent):
+        raise InvalidSentenceMode("sentences requires --pair and excludes --join-adjacent")
+
+
 def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
-         show_prevalence=False, pair=None, line_ranges=None):
+         show_prevalence=False, pair=None, line_ranges=None, sentences=False):
     if not math.isfinite(threshold) or not 0.5 <= threshold <= 1:
         raise ValueError("threshold must be between 0.50 and 1.00")
     if not 2 <= len(reports) <= MAX_REPORTS:
         raise ValueError("expected 2 to 12 reports")
     selected = select_pair(pair, len(reports))
+    check_sentence_mode(sentences, selected, join_adjacent)
     requested = select_line_ranges(pair, line_ranges)
     if requested is not None:
         lengths = {tag: len(reports[int(tag[1:]) - 1].splitlines()) for tag in selected}
@@ -102,7 +114,9 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
         if len(text.encode("utf-8")) > MAX_BYTES or len(text.splitlines()) > MAX_LINES:
             notes.append({"id": tag, "reason": "input_limit"})
             continue
-        lines, windows = [], []
+        lines, windows, sentence_units = [], [], []
+        sentence_limited = False
+        selected_for_sentences = sentences and tag in selected
         previous = None
         for number, raw in enumerate(text.splitlines(), 1):
             line = normalize(raw)
@@ -115,6 +129,17 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
                 continue
             if len(line) >= MIN_CHARS:
                 lines.append((number, number, line))
+            if selected_for_sentences and not sentence_limited and (
+                requested is None or requested[tag][0] <= number <= requested[tag][1]
+            ):
+                for sentence in re.findall(r"[^。]+(?:。|$)", line):
+                    if len(sentence) < MIN_CHARS or sentence in excluded:
+                        continue
+                    if len(sentence_units) == MAX_LINES:
+                        sentence_limited = True
+                        notes.append({"id": tag, "reason": "sentence_unit_limit"})
+                        break
+                    sentence_units.append((number, number, sentence))
             if join_adjacent and previous is not None:
                 start, prior = previous
                 joined = prior + line
@@ -126,6 +151,8 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
         if show_prevalence and lines:
             eligible_reports += 1
             line_counts.update({line for _, _, line in lines})
+        if selected_for_sentences:
+            lines = sentence_units
         lines.extend(windows)
         if not lines:
             notes.append({"id": tag, "reason": "no_eligible_lines"})
@@ -164,6 +191,8 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
         outcome = result(candidates, notes)
         if selected is not None:
             outcome["selected_pair"] = list(selected)
+        if sentences:
+            outcome["comparison_unit"] = "sentence"
         if requested is not None:
             outside = any(requested[tag] != (1, lengths[tag]) for tag in selected)
             outcome["comparison_scope"] = {
@@ -202,8 +231,8 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
                         candidate["line_ranges"] = [[i, i_end], [j, j_end]]
                     if show_prevalence:
                         candidate["exact_line_documents"] = [
-                            line_counts[a] if i == i_end else None,
-                            line_counts[b] if j == j_end else None,
+                            line_counts[a] if not sentences and i == i_end else None,
+                            line_counts[b] if not sentences and j == j_end else None,
                         ]
                     candidates.append(candidate)
                     if len(candidates) == MAX_CANDIDATES:
@@ -264,13 +293,16 @@ def main(argv=None):
                      help="compare only two original anonymous positions")
     cli.add_argument("--line-range", nargs=2, metavar=("START:END", "START:END"),
                      help="inclusive original lines in --pair argument order")
+    cli.add_argument("--sentences", action="store_true",
+                     help="compare only 。-delimited sentences in one selected pair")
     args = cli.parse_args(argv)
     try:
         if args.encoding not in ("utf-8-sig", "cp932"):
             raise ValueError("unsupported_encoding")
         if not 2 <= len(args.files) <= MAX_REPORTS:
             raise ValueError("report_count")
-        select_pair(args.pair, len(args.files))
+        selected = select_pair(args.pair, len(args.files))
+        check_sentence_mode(args.sentences, selected, args.join_adjacent)
         select_line_ranges(args.pair, args.line_range)
         identities = {}
         reports = [read_text(path, identities=identities, position=f"R{i:02}",
@@ -279,7 +311,9 @@ def main(argv=None):
         exclusions = read_text(args.exclude, position="exclusions", encoding=args.encoding).splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
                        join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence,
-                       pair=args.pair, line_ranges=args.line_range)
+                       pair=args.pair, line_ranges=args.line_range, sentences=args.sentences)
+    except InvalidSentenceMode:
+        outcome = result([], [{"reason": "invalid_sentence_mode"}])
     except InvalidLineRange:
         outcome = result([], [{"reason": "invalid_line_range"}])
     except InvalidPair:
