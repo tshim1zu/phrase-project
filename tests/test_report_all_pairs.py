@@ -1,0 +1,56 @@
+"""Synthetic contract for the bounded cross-batch review entry point."""
+import contextlib
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from japhrase import report_all_pairs as tool
+
+
+class AllPairReview(unittest.TestCase):
+    def test_thirty_distinct_inputs_plan_all_unique_pairs_and_find_cross_batch_copy(self):
+        reports = [chr(0x4e00 + i) * 40 for i in range(30)]
+        reports[12] = reports[0]
+        plan = tool.plan_pairs(len(reports))
+        result = tool.scan_pairs(reports, plan, threshold=1)
+        self.assertEqual(len(plan), 435)
+        self.assertEqual(len(set(plan)), 435)
+        self.assertEqual(result["completed_pairs"], 435)
+        self.assertEqual(result["remaining_pairs"], [])
+        self.assertEqual([row["pair"] for row in result["candidates"]], [("R01", "R13")])
+
+    def test_budget_does_not_turn_unreviewed_pairs_into_success(self):
+        reports = ["晴" * 40, "晴" * 40, "雨" * 40]
+        plan = tool.plan_pairs(len(reports))
+        output = io.StringIO()
+        with patch.object(tool.core, "read_text", side_effect=reports), patch.object(
+            tool.core, "MAX_CELLS", 1600
+        ), contextlib.redirect_stdout(output):
+            self.assertEqual(tool.main(["private-a", "private-b", "private-c"]), 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["completed_pairs"], 1)
+        self.assertEqual(result["remaining_pairs"], [["R01", "R03"], ["R02", "R03"]])
+        self.assertNotIn("private", output.getvalue())
+        self.assertEqual(result["pair_plan"], [list(pair) for pair in plan])
+
+    def test_retry_keeps_ids_and_does_not_assume_earlier_pairs_finished(self):
+        reports = ["晴" * 40, "雨" * 40, "雨" * 40]
+        output = io.StringIO()
+        with patch.object(tool.core, "read_text", side_effect=reports), contextlib.redirect_stdout(output):
+            self.assertEqual(tool.main(["--from-pair", "R02", "R03", "a", "b", "c"]), 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["completed_pairs"], 1)
+        self.assertEqual(result["candidates"][0]["pair"], ["R02", "R03"])
+        self.assertEqual(result["remaining_pairs"], [["R01", "R02"], ["R01", "R03"]])
+
+    def test_exclusions_keep_the_existing_comparison_contract(self):
+        template = "定型" * 20
+        reports = [template + "\n" + "晴" * 40, template + "\n" + "雨" * 40]
+        result = tool.scan_pairs(reports, tool.plan_pairs(2), threshold=1, exclusions=[template])
+        self.assertEqual(result["completed_pairs"], 1)
+        self.assertEqual(result["candidates"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
