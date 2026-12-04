@@ -2,7 +2,8 @@
 
 Run: python -m japhrase.report_candidates --threshold .90 --exclude template.txt a.txt b.txt
 UTF-8 text files, in argument order R01, R02, ...; output contains no text/paths.
-Compare whole original lines only, not arbitrary substrings or wrapped passages.
+Default: compare whole original lines only. --join-adjacent also compares two
+consecutive lines without joining across blank, excluded, or quote lines.
 NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
 punctuation and width are otherwise retained. Exclusions use exact normalized lines,
 plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
@@ -29,7 +30,7 @@ def normalize(line):
     return "".join(unicodedata.normalize("NFC", line).casefold().split())
 
 
-def scan(reports, *, threshold=0.90, exclusions=()):
+def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False):
     if not math.isfinite(threshold) or not 0.5 <= threshold <= 1:
         raise ValueError("threshold must be between 0.50 and 1.00")
     if not 2 <= len(reports) <= MAX_REPORTS:
@@ -41,15 +42,28 @@ def scan(reports, *, threshold=0.90, exclusions=()):
         if len(text.encode("utf-8")) > MAX_BYTES or len(text.splitlines()) > MAX_LINES:
             notes.append({"id": tag, "reason": "input_limit"})
             continue
-        lines = []
+        lines, windows = [], []
+        previous = None
         for number, raw in enumerate(text.splitlines(), 1):
             line = normalize(raw)
-            if raw.lstrip().startswith(">") or line in excluded or len(line) < MIN_CHARS:
+            if not line or raw.lstrip().startswith(">") or line in excluded:
+                previous = None
                 continue
             if len(line) > MAX_CHARS:
                 notes.append({"id": tag, "line": number, "reason": "line_limit"})
+                previous = None
                 continue
-            lines.append((number, line))
+            if len(line) >= MIN_CHARS:
+                lines.append((number, number, line))
+            if join_adjacent and previous is not None:
+                start, prior = previous
+                joined = prior + line
+                if MIN_CHARS <= len(joined) <= MAX_CHARS and joined not in excluded:
+                    windows.append((start, number, joined))
+                elif len(joined) > MAX_CHARS:
+                    notes.append({"id": tag, "lines": [start, number], "reason": "line_limit"})
+            previous = (number, line) if join_adjacent else None
+        lines.extend(windows)
         if not lines:
             notes.append({"id": tag, "reason": "no_eligible_lines"})
         documents.append((tag, lines))
@@ -57,8 +71,8 @@ def scan(reports, *, threshold=0.90, exclusions=()):
     candidates = []
     cells = 0
     for (left, a_lines), (right, b_lines) in combinations(documents, 2):
-        for i, a in a_lines:
-            for j, b in b_lines:
+        for i, i_end, a in a_lines:
+            for j, j_end, b in b_lines:
                 longest = max(len(a), len(b))
                 # Exact upper bound on similarity, even with substitutions.
                 if 1 - abs(len(a) - len(b)) / longest < threshold:
@@ -73,9 +87,12 @@ def scan(reports, *, threshold=0.90, exclusions=()):
                     cells += cost
                     score = analyzer.similarity_levenshtein(a, b)
                 if score >= threshold:
-                    candidates.append({"pair": [left, right], "lines": [i, j],
-                                       "distance": round((1 - score) * longest),
-                                       "score": round(score, 6), "status": "要確認"})
+                    candidate = {"pair": [left, right], "lines": [i, j],
+                                 "distance": round((1 - score) * longest),
+                                 "score": round(score, 6), "status": "要確認"}
+                    if join_adjacent:
+                        candidate["line_ranges"] = [[i, i_end], [j, j_end]]
+                    candidates.append(candidate)
                     if len(candidates) == MAX_CANDIDATES:
                         notes.append({"reason": "candidate_limit"})
                         return result(candidates, notes)
@@ -101,13 +118,15 @@ def main(argv=None):
     cli.add_argument("files", nargs="+", help="UTF-8 reports, anonymized by argument order")
     cli.add_argument("--threshold", type=float, default=0.90)
     cli.add_argument("--exclude", help="UTF-8 known template or quotation lines")
+    cli.add_argument("--join-adjacent", action="store_true", help="also compare adjacent two-line windows")
     args = cli.parse_args(argv)
     try:
         if not 2 <= len(args.files) <= MAX_REPORTS:
             raise ValueError("report_count")
         reports = [read_text(path) for path in args.files]
         exclusions = read_text(args.exclude).splitlines() if args.exclude else ()
-        outcome = scan(reports, threshold=args.threshold, exclusions=exclusions)
+        outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
+                       join_adjacent=args.join_adjacent)
     except (OSError, UnicodeError, ValueError):
         outcome = result([], [{"reason": "invalid_or_unreadable_input"}])
     print(json.dumps(outcome, ensure_ascii=False))
