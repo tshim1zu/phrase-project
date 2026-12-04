@@ -225,5 +225,40 @@ class ReportCandidates(unittest.TestCase):
         self.assertEqual(result["not_assessed"], [{"reason": "candidate_limit"}])
 
 
+    def test_selected_pair_preserves_positions_denominator_and_default(self):
+        reports = [COPY, COPY, COPY, OTHER]
+        baseline = tool.scan(reports, show_prevalence=True)
+        with patch.object(tool, "read_text", side_effect=reports), contextlib.redirect_stdout(
+            io.StringIO()
+        ) as out:
+            self.assertEqual(tool.main(["--show-prevalence", "--pair", "R03", "R02",
+                                        "a.txt", "b.txt", "c.txt", "d.txt"]), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["selected_pair"], ["R02", "R03"])
+        self.assertEqual(result["prevalence"], baseline["prevalence"])
+        self.assertEqual(result["prevalence"]["eligible_reports"], 4)
+        self.assertEqual(result["candidates"], [
+            row for row in baseline["candidates"] if row["pair"] == ["R02", "R03"]
+        ])
+        self.assertEqual(result["candidates"][0]["exact_line_documents"], [3, 3])
+        self.assertNotIn("selected_pair", tool.scan(reports, pair=None))
+
+    def test_invalid_selections_fail_without_reading_files(self):
+        for pair in (("R01", "R01"), ("R01", "R03"), ("private", "R02")):
+            with self.subTest(pair=pair), patch.object(tool, "read_text") as read, \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(tool.main(["--pair", *pair, "a.txt", "b.txt"]), 2)
+                read.assert_not_called()
+                self.assertEqual(json.loads(out.getvalue())["not_assessed"],
+                                 [{"reason": "invalid_pair"}])
+
+    def test_a_selected_pair_can_still_exceed_its_budget(self):
+        with patch.object(tool, "MAX_CELLS", 1):
+            result = tool.scan([COPY, COPY, COPY + "追"], pair=("R02", "R03"))
+        self.assertEqual(result["selected_pair"], ["R02", "R03"])
+        self.assertEqual(result["status"], "判定不能を含む")
+        self.assertEqual(result["pair_coverage"]["not_started"], [["R02", "R03"]])
+
+
 if __name__ == "__main__":
     unittest.main()
