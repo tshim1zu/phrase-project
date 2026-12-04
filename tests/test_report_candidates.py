@@ -77,5 +77,32 @@ class ReportCandidates(unittest.TestCase):
         self.assertIn({"reason": "work_limit"}, out["not_assessed"])
 
 
+    def test_prevalence_counts_reports_not_repeated_lines_and_never_filters(self):
+        reports = [COPY + "\n" + COPY + "\n" + OTHER, COPY + "\n" + OTHER, COPY, COPY]
+        base = tool.scan(reports, threshold=1)
+        out = tool.scan(reports, threshold=1, show_prevalence=True)
+        self.assertEqual(out["prevalence"], {"eligible_reports": 4, "input_reports": 4,
+                                             "status": "context_only"})
+        paired = [x for x in out["candidates"] if x["pair"] == ["R01", "R02"]]
+        self.assertEqual({tuple(x["exact_line_documents"]) for x in paired}, {(4, 4), (2, 2)})
+        self.assertEqual([{k: v for k, v in x.items() if k != "exact_line_documents"}
+                          for x in out["candidates"]], base["candidates"])
+        self.assertNotIn("prevalence", base)
+
+    def test_prevalence_low_sample_and_filtered_quotes(self):
+        out = tool.scan([COPY, COPY, "> " + COPY, OTHER], threshold=1,
+                        exclusions=[OTHER], show_prevalence=True)
+        self.assertEqual(out["prevalence"], {"eligible_reports": 2, "input_reports": 4,
+                                             "status": "insufficient_reports"})
+        self.assertEqual(out["candidates"][0]["exact_line_documents"], [2, 2])
+
+    def test_prevalence_does_not_treat_joined_windows_as_lines(self):
+        wrapped = COPY[:16] + "\n" + COPY[16:]
+        out = tool.scan([COPY, wrapped, COPY], threshold=1,
+                        join_adjacent=True, show_prevalence=True)
+        hit = next(x for x in out["candidates"] if x["pair"] == ["R01", "R02"])
+        self.assertEqual(hit["exact_line_documents"], [2, None])
+
+
 if __name__ == "__main__":
     unittest.main()
