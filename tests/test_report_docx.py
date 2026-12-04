@@ -103,3 +103,35 @@ class WordTests(unittest.TestCase):
             paths[5].write_bytes(b"not a Word file")
             code, corrupt = run(["--skip-unsupported"])
             self.assertEqual((code, corrupt["completed_pairs"]), (2, 0))
+
+    def test_mixed_compares_across_formats_with_template_and_stable_ids(self):
+        common = "提出のときは以下の課題について自分の言葉で十分に説明してください。"
+        answer = "身近な観測から問いを立てて別の条件でも同じ結果になるかを調べました。"
+        with tempfile.TemporaryDirectory() as root:
+            paths = [Path(root)/name for name in ("name.docx", "skip.docx", "name.txt", "prompt.txt")]
+            paths[0].write_bytes(package(p(common) + p(answer)))
+            paths[1].write_bytes(package("<w:tbl/>"))
+            paths[2].write_text(common+"\n"+answer.replace("観測", "実験"), encoding="utf-8")
+            paths[3].write_text(common, encoding="utf-8")
+            def run(flags, inputs):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status = word.main([*flags, "--exclude", str(paths[3]), *map(str, inputs)])
+                self.assertNotIn("name.", out.getvalue())
+                return status, json.loads(out.getvalue())
+            code, both = run(["--mixed"], [paths[0], paths[2]])
+            self.assertEqual((code, both["completed_pairs"]), (0, 1))
+            self.assertEqual([(x["pair"], x["lines"]) for x in both["candidates"]],
+                             [(["R01","R02"], [2,2])])
+            code, partial = run(["--mixed","--skip-unsupported"], paths[:3])
+            self.assertEqual((code, partial["completed_pairs"]), (2, 1))
+            self.assertEqual(partial["candidates"][0]["pair"], ["R01","R03"])
+            self.assertEqual(partial["remaining_pairs"], [["R01","R02"],["R02","R03"]])
+            old = Path(root)/"old.doc"
+            old.write_bytes(paths[0].read_bytes())
+            code, bad = run(["--mixed","--skip-unsupported"], [old, paths[2]])
+            self.assertEqual((code, bad["completed_pairs"]), (2, 0))
+            self.assertEqual(bad["not_assessed"][0]["reason"], "unsupported_file_extension")
+            paths[0].write_bytes(b"broken zip")
+            code, bad = run(["--mixed","--skip-unsupported"], [paths[0], paths[2]])
+            self.assertEqual((code, bad["completed_pairs"]), (2, 0))
