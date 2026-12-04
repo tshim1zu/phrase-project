@@ -11,6 +11,9 @@ consecutive lines without joining across blank, excluded, or quote lines.
 --show-prevalence reports exact normalized single-line document counts as context
 only. It never excludes common material; counts below three eligible reports offer
 too little context. Joined windows do not have a single-line prevalence count.
+On a comparison or candidate limit, pair_coverage distinguishes completed,
+partly checked and unstarted pairs of eligible reports. Completed means only
+the eligible comparison units were examined or safely pruned, not the whole report.
 NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
 punctuation and width are otherwise retained. Exclusions use exact normalized lines,
 plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
@@ -84,6 +87,21 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_pr
     analyzer = SimilarityAnalyzer(method="levenshtein")
     candidates = []
     cells = 0
+    pairs = list(combinations((doc for doc in documents if doc[1]), 2))
+
+    def stop(reason, index, pair_state):
+        notes.append({"reason": reason})
+        outcome = finish()
+        ids = [[left, right] for (left, _), (right, _) in pairs]
+        complete_end = index + (pair_state == "completed")
+        unstarted_begin = index + (pair_state != "not_started")
+        outcome["pair_coverage"] = {
+            "scope": "eligible_units_only",
+            "completed": ids[:complete_end],
+            "partial": ids[index:index + 1] if pair_state == "partial" else [],
+            "not_started": ids[unstarted_begin:],
+        }
+        return outcome
 
     def finish():
         outcome = result(candidates, notes)
@@ -95,9 +113,9 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_pr
             }
         return outcome
 
-    for (left, a_lines), (right, b_lines) in combinations(documents, 2):
-        for i, i_end, a in a_lines:
-            for j, j_end, b in b_lines:
+    for index, ((left, a_lines), (right, b_lines)) in enumerate(pairs):
+        for ia, (i, i_end, a) in enumerate(a_lines):
+            for ib, (j, j_end, b) in enumerate(b_lines):
                 longest = max(len(a), len(b))
                 # Exact upper bound on similarity, even with substitutions.
                 if 1 - abs(len(a) - len(b)) / longest < threshold:
@@ -107,8 +125,7 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_pr
                 else:
                     cost = len(a) * len(b)
                     if cells + cost > MAX_CELLS:
-                        notes.append({"reason": "work_limit"})
-                        return finish()
+                        return stop("work_limit", index, "partial" if ia or ib else "not_started")
                     cells += cost
                     score = analyzer.similarity_levenshtein(a, b)
                 if score >= threshold:
@@ -124,8 +141,8 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_pr
                         ]
                     candidates.append(candidate)
                     if len(candidates) == MAX_CANDIDATES:
-                        notes.append({"reason": "candidate_limit"})
-                        return finish()
+                        last = ia == len(a_lines) - 1 and ib == len(b_lines) - 1
+                        return stop("candidate_limit", index, "completed" if last else "partial")
     return finish()
 
 
