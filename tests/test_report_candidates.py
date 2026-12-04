@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from japhrase import report_candidates as tool
@@ -102,6 +103,37 @@ class ReportCandidates(unittest.TestCase):
                         join_adjacent=True, show_prevalence=True)
         hit = next(x for x in out["candidates"] if x["pair"] == ["R01", "R02"])
         self.assertEqual(hit["exact_line_documents"], [2, None])
+
+
+    def test_file_identity_rejects_same_argument_and_alias_without_leaking_paths(self):
+        for aliases in (("p.txt", "p.txt"), ("p.txt", "./p.txt"), ("p.txt", "link.txt")):
+            with self.subTest(aliases=aliases):
+                code, output = self.identity_cli(aliases, [11, 11])
+                self.assertEqual(code, 2)
+                self.assertEqual(output["candidates"], [])
+                self.assertEqual(output["not_assessed"], [
+                    {"reason": "duplicate_report_file", "inputs": ["R01", "R02"]},
+                ])
+
+    def test_distinct_files_with_identical_content_are_not_deduplicated(self):
+        code, output = self.identity_cli(("p.txt", "q.txt", "r.txt"), [11, 12, 13])
+        self.assertEqual(code, 0)
+        self.assertEqual(output["prevalence"]["eligible_reports"], 3)
+        self.assertEqual(len(output["candidates"]), 3)
+        self.assertEqual(output["candidates"][0]["exact_line_documents"], [3, 3])
+
+    def identity_cli(self, paths, inodes):
+        handles = []
+        for idx in range(len(inodes)):
+            handle = io.BytesIO(COPY.encode("utf-8"))
+            handle.fileno = lambda idx=idx: idx
+            handles.append(handle)
+        stdout = io.StringIO()
+        with patch.object(tool, "open", side_effect=handles, create=True), patch.object(
+            tool.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=7, st_ino=inodes[fd])
+        ), contextlib.redirect_stdout(stdout):
+            code = tool.main(["--show-prevalence", *paths])
+        return code, json.loads(stdout.getvalue())
 
 
 if __name__ == "__main__":
