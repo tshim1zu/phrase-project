@@ -189,5 +189,41 @@ class ReportCandidates(unittest.TestCase):
         return code, json.loads(stdout.getvalue())
 
 
+    def test_candidate_limit_classifies_completed_partial_and_unstarted_pairs(self):
+        reports = [COPY, COPY, COPY + "\n" + COPY, COPY]
+        with patch.object(tool, "read_text", side_effect=reports), patch.object(
+            tool, "MAX_CANDIDATES", 2
+        ), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(tool.main(["a.txt", "b.txt", "c.txt", "d.txt"]), 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual([row["pair"] for row in result["candidates"]],
+                         [["R01", "R02"], ["R01", "R03"]])
+        self.assertEqual(result["pair_coverage"], {
+            "scope": "eligible_units_only", "completed": [["R01", "R02"]],
+            "partial": [["R01", "R03"]],
+            "not_started": [["R01", "R04"], ["R02", "R03"], ["R02", "R04"], ["R03", "R04"]],
+        })
+
+    def test_budget_at_first_unit_does_not_count_as_started(self):
+        reports = [COPY, COPY, COPY + "追"]
+        with patch.object(tool, "read_text", side_effect=reports), patch.object(
+            tool, "MAX_CELLS", 1
+        ), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(tool.main(["a.txt", "b.txt", "c.txt"]), 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertEqual(result["pair_coverage"], {
+            "scope": "eligible_units_only", "completed": [["R01", "R02"]], "partial": [],
+            "not_started": [["R01", "R03"], ["R02", "R03"]],
+        })
+
+    def test_cap_on_last_unit_records_pair_as_completed_without_muting_limit(self):
+        with patch.object(tool, "MAX_CANDIDATES", 1):
+            result = tool.scan([COPY, COPY])
+        self.assertEqual(result["pair_coverage"]["completed"], [["R01", "R02"]])
+        self.assertEqual(result["pair_coverage"]["partial"], [])
+        self.assertEqual(result["not_assessed"], [{"reason": "candidate_limit"}])
+
+
 if __name__ == "__main__":
     unittest.main()
