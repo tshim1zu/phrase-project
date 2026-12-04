@@ -50,5 +50,32 @@ class ReportCandidates(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue())["candidates"][0]["pair"], ["R01", "R02"])
 
 
+    def test_optional_window_recovers_wrap_shift_without_changing_default(self):
+        left = COPY[:13] + "\n" + COPY[13:]
+        right = COPY[:26] + "\n" + COPY[26:]
+        self.assertEqual(tool.scan([left, right])["candidates"], [])
+        hit = tool.scan([left, right], threshold=1, join_adjacent=True)["candidates"][0]
+        self.assertEqual((hit["distance"], hit["line_ranges"]), (0, [[1, 2], [1, 2]]))
+        ordinary = tool.scan([COPY, COPY])["candidates"][0]
+        self.assertEqual(set(ordinary), {"pair", "lines", "distance", "score", "status"})
+        self.assertEqual(ordinary["lines"], [1, 1])
+
+    def test_window_does_not_join_across_blank_quote_or_excluded_lines(self):
+        for delimiter in ("", "> quotation", "known template"):
+            with self.subTest(delimiter=delimiter):
+                wrapped = COPY[:16] + "\n" + delimiter + "\n" + COPY[16:]
+                out = tool.scan([COPY, wrapped], threshold=1, join_adjacent=True,
+                                exclusions=["known template"])
+                self.assertEqual(out["candidates"], [])
+
+    def test_wrapped_exclusion_stays_excluded_and_budget_still_applies(self):
+        wrapped = COPY[:16] + "\n" + COPY[16:]
+        self.assertEqual(tool.scan([COPY, wrapped], threshold=1, join_adjacent=True,
+                                   exclusions=[COPY])["candidates"], [])
+        with patch.object(tool, "MAX_CELLS", 1):
+            out = tool.scan([COPY + "追", wrapped], join_adjacent=True)
+        self.assertIn({"reason": "work_limit"}, out["not_assessed"])
+
+
 if __name__ == "__main__":
     unittest.main()
