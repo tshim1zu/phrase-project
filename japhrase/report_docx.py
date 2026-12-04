@@ -123,6 +123,8 @@ def main(argv=None):
     parser.add_argument("--threshold", type=float, default=.90)
     parser.add_argument("--exclude", help="UTF-8 plain text, one template line per line")
     parser.add_argument("--work-windows", type=int, default=1)
+    parser.add_argument("--skip-unsupported", action="store_true",
+                        help="compare readable body paragraphs; leave every pair involving unsupported markup unassessed")
     opts = parser.parse_args(argv)
     result = pairs.new_result([])
     position = "settings"
@@ -132,14 +134,46 @@ def main(argv=None):
         if (not math.isfinite(opts.threshold) or not .5 <= opts.threshold <= 1
                 or not 1 <= opts.work_windows <= pairs.MAX_WORK_WINDOWS):
             raise WordInput("invalid_settings")
-        reports, seen = [], set()
+        reports, ids, rejected, seen = [], [], [], set()
         for i, path in enumerate(opts.files, 1):
             position = f"R{i:02}"
-            reports.append(read_word(path, seen))
+            try:
+                reports.append(read_word(path, seen))
+                ids.append(position)
+            except WordInput as exc:
+                if not opts.skip_unsupported or not str(exc).startswith("unsupported_docx_"):
+                    raise
+                rejected.append({"input": position, "reason": str(exc)})
         position = "exclusions"
         exclude = core.read_text(opts.exclude).splitlines() if opts.exclude else ()
-        result = pairs.scan_pairs(reports, plan, threshold=opts.threshold, exclusions=exclude,
-                                  work_windows=opts.work_windows)
+        if not rejected:
+            result = pairs.scan_pairs(reports, plan, threshold=opts.threshold, exclusions=exclude,
+                                      work_windows=opts.work_windows)
+        else:
+            result["not_assessed"].extend(rejected)
+            if len(reports) >= 2:
+                partial = pairs.scan_pairs(reports, pairs.plan_pairs(len(reports)),
+                                           threshold=opts.threshold, exclusions=exclude,
+                                           work_windows=opts.work_windows)
+                def original(tag):
+                    return ids[int(tag[1:]) - 1]
+                def original_pair(pair):
+                    return tuple(map(original, pair))
+                still_pending = set(map(original_pair, partial["remaining_pairs"]))
+                allowed = set(ids)
+                result["remaining_pairs"] = [pair for pair in plan
+                    if not set(pair) <= allowed or pair in still_pending]
+                result["completed_pairs"] = partial["completed_pairs"]
+                for key in ("candidates", "not_assessed"):
+                    for row in partial[key]:
+                        item = dict(row)
+                        if "pair" in item:
+                            item["pair"] = original_pair(item["pair"])
+                        if "id" in item:
+                            item["id"] = original(item["id"])
+                        result[key].append(item)
+                if "work_windows" in partial:
+                    result["work_windows"] = partial["work_windows"]
     except WordInput as exc:
         result["not_assessed"].append({"input": position, "reason": str(exc)})
     except (ValueError, OSError, KeyError, ET.ParseError, zipfile.BadZipFile,
