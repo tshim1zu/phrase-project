@@ -1,0 +1,77 @@
+"""Synthetic Word packages; no student files, macros, or external resources."""
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from japhrase import report_docx as word
+
+WNS = word.W[1:-1]
+
+
+def package(body, extra=None, main_type=word.DOC):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", f'<Types xmlns="{word.CT[1:-1]}"><Override '
+                   f'PartName="/word/document.xml" ContentType="{main_type}"/></Types>')
+        z.writestr("_rels/.rels", f'<Relationships xmlns="{word.REL[1:-1]}"><Relationship '
+                   f'Id="r1" Type="{word.OFFICE}" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", f'<w:document xmlns:w="{WNS}"><w:body>'
+                   + body + '<w:sectPr/></w:body></w:document>')
+        if extra:
+            z.writestr(extra, "<empty/>")
+    return stream.getvalue()
+
+
+def p(text):
+    return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+
+class WordTests(unittest.TestCase):
+    def test_paragraph_and_line_positions(self):
+        data = package(p("一") + "<w:p><w:r><w:t>二</w:t><w:br/><w:t>三</w:t>"
+                       "<w:tab/><w:t>四</w:t></w:r></w:p>")
+        self.assertEqual(word.paragraphs(data), "一\n二\n三\t四")
+
+    def test_unsupported_and_macros(self):
+        for body in ("<w:tbl/>", "<w:p><w:r><w:ruby/></w:r></w:p>",
+                     "<w:p><w:del/></w:p>", "<w:p><w:hyperlink/></w:p>"):
+            with self.subTest(body=body), self.assertRaises(word.WordInput):
+                word.paragraphs(package(p("普通") + body))
+        for part in ("word/footnotes.xml", "word/header1.xml", "word/comments.xml"):
+            with self.subTest(part=part), self.assertRaises(word.WordInput):
+                word.paragraphs(package(p("普通"), extra=part))
+        with self.assertRaises(word.WordInput):
+            word.paragraphs(package(p("普通"), main_type="application/other"))
+
+    def test_cli_candidate_and_failure_no_paths_or_plaintext(self):
+        line = "身近な観測から問いを立てて別の条件でも同じ結果になるかを調べました。"
+        with tempfile.TemporaryDirectory() as root:
+            paths = [Path(root)/f"private-name-{i}.docx" for i in range(3)]
+            paths[0].write_bytes(package(p("短い前文")+p(line)))
+            paths[1].write_bytes(package(p("別の前文")+p(line.replace("別の", "他の"))))
+            paths[2].write_bytes(b"not a Word file")
+            def invoke(args):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = word.main([str(a) for a in args])
+                raw = buf.getvalue()
+                self.assertNotIn("private-name", raw)
+                self.assertNotIn("身近な観測", raw)
+                return code, json.loads(raw)
+            code, result = invoke(paths[:2])
+            self.assertEqual((code, result["completed_pairs"]), (0, 1))
+            self.assertEqual(len(result["candidates"]), 1)
+            self.assertEqual(result["candidates"][0]["pair"], ["R01", "R02"])
+            for third in (paths[2], paths[0]):
+                code, result = invoke([*paths[:2], third])
+                self.assertEqual((code, result["completed_pairs"], result["candidates"]), (2, 0, []))
+                self.assertEqual(result["not_assessed"][0]["input"], "R03")
+            paths[2].write_bytes(package(p(line) + "<w:tbl/>"))
+            code, result = invoke(paths)
+            self.assertEqual(code, 2)
+            self.assertEqual(result["not_assessed"], [{"input":"R03","reason":"unsupported_docx_body"}])
