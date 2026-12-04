@@ -16,6 +16,8 @@ partly checked and unstarted pairs of eligible reports. Completed means only
 the eligible comparison units were examined or safely pruned, not the whole report.
 --pair R01 R02 compares only that anonymous pair; pass the original files in
 the original order to preserve report numbers and prevalence across the batch.
+With --pair, --line-range START:END START:END limits comparison to inclusive
+original line ranges in pair-argument order. Anything outside is not assessed.
 NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
 punctuation and width are otherwise retained. Exclusions use exact normalized lines,
 plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
@@ -25,6 +27,7 @@ import argparse
 import json
 import math
 import os
+import re
 import unicodedata
 from collections import Counter
 from itertools import combinations
@@ -57,13 +60,39 @@ def select_pair(pair, report_count):
     return tuple(sorted(pair))
 
 
+class InvalidLineRange(ValueError):
+    pass
+
+
+def select_line_ranges(pair, ranges):
+    if ranges is None:
+        return None
+    if pair is None or len(ranges) != 2:
+        raise InvalidLineRange("line ranges require a pair and two ranges")
+    chosen = {}
+    for tag, value in zip(pair, ranges):
+        match = re.fullmatch(r"([0-9]{1,2}):([0-9]{1,2})", value)
+        if match is None:
+            raise InvalidLineRange("expected START:END")
+        start, end = map(int, match.groups())
+        if not 1 <= start <= end <= MAX_LINES:
+            raise InvalidLineRange("invalid line range")
+        chosen[tag] = (start, end)
+    return chosen
+
+
 def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
-         show_prevalence=False, pair=None):
+         show_prevalence=False, pair=None, line_ranges=None):
     if not math.isfinite(threshold) or not 0.5 <= threshold <= 1:
         raise ValueError("threshold must be between 0.50 and 1.00")
     if not 2 <= len(reports) <= MAX_REPORTS:
         raise ValueError("expected 2 to 12 reports")
     selected = select_pair(pair, len(reports))
+    requested = select_line_ranges(pair, line_ranges)
+    if requested is not None:
+        lengths = {tag: len(reports[int(tag[1:]) - 1].splitlines()) for tag in selected}
+        if any(requested[tag][1] > lengths[tag] for tag in selected):
+            raise InvalidLineRange("range extends past the original report")
     excluded = {normalize(line) for line in exclusions}
     documents, notes = [], []
     line_counts = Counter()
@@ -107,6 +136,13 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
     pairs = list(combinations((doc for doc in documents if doc[1]), 2))
     if selected is not None:
         pairs = [p for p in pairs if (p[0][0], p[1][0]) == selected]
+        if requested is not None:
+            pairs = [tuple(
+                (tag, [line for line in units if requested[tag][0] <= line[0]
+                       and line[1] <= requested[tag][1]])
+                for tag, units in p
+            ) for p in pairs]
+            pairs = [p for p in pairs if p[0][1] and p[1][1]]
         if not pairs:
             notes.append({"reason": "selected_pair_no_eligible_units"})
 
@@ -128,6 +164,13 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
         outcome = result(candidates, notes)
         if selected is not None:
             outcome["selected_pair"] = list(selected)
+        if requested is not None:
+            outside = any(requested[tag] != (1, lengths[tag]) for tag in selected)
+            outcome["comparison_scope"] = {
+                "kind": "selected_line_ranges",
+                "line_ranges": {tag: list(requested[tag]) for tag in selected},
+                "outside_selected_ranges": "not_assessed" if outside else "none",
+            }
         if show_prevalence:
             outcome["prevalence"] = {
                 "eligible_reports": eligible_reports,
@@ -219,13 +262,16 @@ def main(argv=None):
                      help="include exact normalized line document counts; never filter")
     cli.add_argument("--pair", nargs=2, metavar=("R01", "R02"),
                      help="compare only two original anonymous positions")
+    cli.add_argument("--line-range", nargs=2, metavar=("START:END", "START:END"),
+                     help="inclusive original lines in --pair argument order")
     args = cli.parse_args(argv)
     try:
         if args.encoding not in ("utf-8-sig", "cp932"):
             raise ValueError("unsupported_encoding")
         if not 2 <= len(args.files) <= MAX_REPORTS:
             raise ValueError("report_count")
-        selected = select_pair(args.pair, len(args.files))
+        select_pair(args.pair, len(args.files))
+        select_line_ranges(args.pair, args.line_range)
         identities = {}
         reports = [read_text(path, identities=identities, position=f"R{i:02}",
                              encoding=args.encoding)
@@ -233,7 +279,9 @@ def main(argv=None):
         exclusions = read_text(args.exclude, position="exclusions", encoding=args.encoding).splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
                        join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence,
-                       pair=selected)
+                       pair=args.pair, line_ranges=args.line_range)
+    except InvalidLineRange:
+        outcome = result([], [{"reason": "invalid_line_range"}])
     except InvalidPair:
         outcome = result([], [{"reason": "invalid_pair"}])
     except DuplicateReport as exc:
