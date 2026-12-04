@@ -260,5 +260,47 @@ class ReportCandidates(unittest.TestCase):
         self.assertEqual(result["pair_coverage"]["not_started"], [["R02", "R03"]])
 
 
+    def test_line_ranges_keep_argument_pair_positions_original_lines_and_batch_counts(self):
+        reports = [COPY, OTHER + "\n" + COPY + "\n" + OTHER, COPY + "\n" + OTHER]
+        with patch.object(tool, "read_text", side_effect=reports), contextlib.redirect_stdout(
+            io.StringIO()
+        ) as out:
+            self.assertEqual(tool.main(["--show-prevalence", "--pair", "R03", "R02",
+                                        "--line-range", "1:1", "2:2", "a", "b", "c"]), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["comparison_scope"], {
+            "kind": "selected_line_ranges", "line_ranges": {"R02": [2, 2], "R03": [1, 1]},
+            "outside_selected_ranges": "not_assessed",
+        })
+        self.assertEqual(result["candidates"][0]["lines"], [2, 1])
+        self.assertEqual(result["candidates"][0]["exact_line_documents"], [3, 3])
+        self.assertEqual(result["prevalence"]["eligible_reports"], 3)
+        self.assertNotIn("comparison_scope", tool.scan(reports, pair=("R02", "R03")))
+
+    def test_line_range_errors_and_ineligible_selection_are_not_clear(self):
+        for args in (["--line-range", "1:1", "1:1"],
+                     ["--pair", "R01", "R02", "--line-range", "2:1", "1:1"],
+                     ["--pair", "R01", "R02", "--line-range", "1:2", "1:1"]):
+            with self.subTest(args=args), patch.object(tool, "read_text", return_value=COPY), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(tool.main([*args, "a", "b"]), 2)
+                self.assertEqual(json.loads(out.getvalue())["not_assessed"], [
+                    {"reason": "invalid_line_range"},
+                ])
+        out = tool.scan(["短い\n" + COPY, COPY], pair=("R01", "R02"), line_ranges=("1:1", "1:1"))
+        self.assertEqual(out["status"], "判定不能を含む")
+        self.assertIn({"reason": "selected_pair_no_eligible_units"}, out["not_assessed"])
+
+    def test_line_range_does_not_use_windows_crossing_an_edge(self):
+        wrapped = COPY[:16] + "\n" + COPY[16:]
+        out = tool.scan([COPY, wrapped], threshold=1, join_adjacent=True,
+                        pair=("R01", "R02"), line_ranges=("1:1", "2:2"))
+        self.assertEqual(out["candidates"], [])
+        whole = tool.scan([COPY, wrapped], threshold=1, join_adjacent=True,
+                          pair=("R01", "R02"), line_ranges=("1:1", "1:2"))
+        self.assertEqual(whole["candidates"][0]["line_ranges"], [[1, 1], [1, 2]])
+        self.assertEqual(whole["comparison_scope"]["outside_selected_ranges"], "none")
+
+
 if __name__ == "__main__":
     unittest.main()
