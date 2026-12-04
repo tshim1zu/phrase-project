@@ -4,6 +4,9 @@ Run: python -m japhrase.report_candidates --threshold .90 --exclude template.txt
 UTF-8 text files, in argument order R01, R02, ...; output contains no text/paths.
 Default: compare whole original lines only. --join-adjacent also compares two
 consecutive lines without joining across blank, excluded, or quote lines.
+--show-prevalence reports exact normalized single-line document counts as context
+only. It never excludes common material; counts below three eligible reports offer
+too little context. Joined windows do not have a single-line prevalence count.
 NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
 punctuation and width are otherwise retained. Exclusions use exact normalized lines,
 plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
@@ -13,6 +16,7 @@ import argparse
 import json
 import math
 import unicodedata
+from collections import Counter
 from itertools import combinations
 
 from .similarity import SimilarityAnalyzer
@@ -30,13 +34,15 @@ def normalize(line):
     return "".join(unicodedata.normalize("NFC", line).casefold().split())
 
 
-def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False):
+def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_prevalence=False):
     if not math.isfinite(threshold) or not 0.5 <= threshold <= 1:
         raise ValueError("threshold must be between 0.50 and 1.00")
     if not 2 <= len(reports) <= MAX_REPORTS:
         raise ValueError("expected 2 to 12 reports")
     excluded = {normalize(line) for line in exclusions}
     documents, notes = [], []
+    line_counts = Counter()
+    eligible_reports = 0
     for i, text in enumerate(reports, 1):
         tag = f"R{i:02}"
         if len(text.encode("utf-8")) > MAX_BYTES or len(text.splitlines()) > MAX_LINES:
@@ -63,6 +69,9 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False):
                 elif len(joined) > MAX_CHARS:
                     notes.append({"id": tag, "lines": [start, number], "reason": "line_limit"})
             previous = (number, line) if join_adjacent else None
+        if show_prevalence and lines:
+            eligible_reports += 1
+            line_counts.update({line for _, _, line in lines})
         lines.extend(windows)
         if not lines:
             notes.append({"id": tag, "reason": "no_eligible_lines"})
@@ -70,6 +79,17 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False):
     analyzer = SimilarityAnalyzer(method="levenshtein")
     candidates = []
     cells = 0
+
+    def finish():
+        outcome = result(candidates, notes)
+        if show_prevalence:
+            outcome["prevalence"] = {
+                "eligible_reports": eligible_reports,
+                "input_reports": len(reports),
+                "status": "insufficient_reports" if eligible_reports < 3 else "context_only",
+            }
+        return outcome
+
     for (left, a_lines), (right, b_lines) in combinations(documents, 2):
         for i, i_end, a in a_lines:
             for j, j_end, b in b_lines:
@@ -83,7 +103,7 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False):
                     cost = len(a) * len(b)
                     if cells + cost > MAX_CELLS:
                         notes.append({"reason": "work_limit"})
-                        return result(candidates, notes)
+                        return finish()
                     cells += cost
                     score = analyzer.similarity_levenshtein(a, b)
                 if score >= threshold:
@@ -92,11 +112,16 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False):
                                  "score": round(score, 6), "status": "要確認"}
                     if join_adjacent:
                         candidate["line_ranges"] = [[i, i_end], [j, j_end]]
+                    if show_prevalence:
+                        candidate["exact_line_documents"] = [
+                            line_counts[a] if i == i_end else None,
+                            line_counts[b] if j == j_end else None,
+                        ]
                     candidates.append(candidate)
                     if len(candidates) == MAX_CANDIDATES:
                         notes.append({"reason": "candidate_limit"})
-                        return result(candidates, notes)
-    return result(candidates, notes)
+                        return finish()
+    return finish()
 
 
 def result(candidates, notes):
@@ -119,6 +144,8 @@ def main(argv=None):
     cli.add_argument("--threshold", type=float, default=0.90)
     cli.add_argument("--exclude", help="UTF-8 known template or quotation lines")
     cli.add_argument("--join-adjacent", action="store_true", help="also compare adjacent two-line windows")
+    cli.add_argument("--show-prevalence", action="store_true",
+                     help="include exact normalized line document counts; never filter")
     args = cli.parse_args(argv)
     try:
         if not 2 <= len(args.files) <= MAX_REPORTS:
@@ -126,7 +153,7 @@ def main(argv=None):
         reports = [read_text(path) for path in args.files]
         exclusions = read_text(args.exclude).splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
-                       join_adjacent=args.join_adjacent)
+                       join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence)
     except (OSError, UnicodeError, ValueError):
         outcome = result([], [{"reason": "invalid_or_unreadable_input"}])
     print(json.dumps(outcome, ensure_ascii=False))
