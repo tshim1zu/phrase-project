@@ -136,5 +136,58 @@ class ReportCandidates(unittest.TestCase):
         return code, json.loads(stdout.getvalue())
 
 
+    def test_explicit_encoding_keeps_bom_defaults_and_accepts_cp932_strictly(self):
+        for texts, args in (
+            ([COPY.encode("utf-8"), COPY.encode("utf-8-sig")], []),
+            ([COPY.encode("cp932"), COPY.encode("cp932")], ["--encoding", "cp932"]),
+        ):
+            with self.subTest(args=args):
+                code, result = self.encoding_cli(texts, args)
+                self.assertEqual(code, 0)
+                self.assertEqual(result["candidates"][0]["distance"], 0)
+
+    def test_decode_error_is_distinct_and_anonymous(self):
+        for bad, encoding in ((COPY.encode("cp932"), "utf-8-sig"),
+                              (b"\x82", "cp932"), ("あ".encode("utf-8"), "cp932")):
+            with self.subTest(encoding=encoding, bad_len=len(bad)):
+                code, result = self.encoding_cli([COPY.encode(encoding), bad],
+                                                 ["--encoding", encoding])
+                self.assertEqual(code, 2)
+                self.assertEqual(result["candidates"], [])
+                self.assertEqual(result["not_assessed"], [
+                    {"reason": "decode_error", "input": "R02", "encoding": encoding},
+                ])
+
+    def test_exclusion_decode_error_has_no_path_and_io_keeps_generic_reason(self):
+        code, result = self.encoding_cli([COPY.encode(), COPY.encode(), b"\xff"],
+                                         ["--exclude", "private-template.txt"])
+        self.assertEqual(code, 2)
+        self.assertEqual(result["not_assessed"], [
+            {"reason": "decode_error", "input": "exclusions", "encoding": "utf-8-sig"},
+        ])
+        stdout = io.StringIO()
+        with patch.object(tool, "open", side_effect=OSError("private path"), create=True), \
+             contextlib.redirect_stdout(stdout):
+            self.assertEqual(tool.main(["p.txt", "q.txt"]), 2)
+        self.assertNotIn("private", stdout.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())["not_assessed"], [
+            {"reason": "invalid_or_unreadable_input"},
+        ])
+
+    def encoding_cli(self, encoded, options):
+        handles = []
+        for idx, data in enumerate(encoded):
+            handle = io.BytesIO(data)
+            handle.fileno = lambda idx=idx: idx
+            handles.append(handle)
+        stdout = io.StringIO()
+        with patch.object(tool, "open", side_effect=handles, create=True), patch.object(
+            tool.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=7, st_ino=fd + 1)
+        ), contextlib.redirect_stdout(stdout):
+            code = tool.main([*options, "private-p.txt", "private-q.txt"])
+        self.assertNotIn("private", stdout.getvalue())
+        return code, json.loads(stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
