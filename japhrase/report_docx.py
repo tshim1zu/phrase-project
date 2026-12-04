@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+from pathlib import Path
 import stat
 import xml.etree.ElementTree as ET
 import zipfile
@@ -102,7 +103,7 @@ def paragraphs(raw):
     return text
 
 
-def read_word(path, seen):
+def read_word(path, seen, position):
     with open(path, "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_PACKAGE:
@@ -110,7 +111,8 @@ def read_word(path, seen):
         key = (info.st_dev, info.st_ino)
         if info.st_ino and key in seen:
             raise WordInput("duplicate_report_file")
-        seen.add(key)
+        if info.st_ino:
+            seen[key] = position
         raw = handle.read(MAX_PACKAGE+1)
     if len(raw) > MAX_PACKAGE:
         raise WordInput("invalid_or_oversize_docx")
@@ -125,6 +127,8 @@ def main(argv=None):
     parser.add_argument("--work-windows", type=int, default=1)
     parser.add_argument("--skip-unsupported", action="store_true",
                         help="compare readable body paragraphs; leave every pair involving unsupported markup unassessed")
+    parser.add_argument("--mixed", action="store_true",
+                        help="also read .txt reports as UTF-8; keep one shared pair plan")
     opts = parser.parse_args(argv)
     result = pairs.new_result([])
     position = "settings"
@@ -134,11 +138,18 @@ def main(argv=None):
         if (not math.isfinite(opts.threshold) or not .5 <= opts.threshold <= 1
                 or not 1 <= opts.work_windows <= pairs.MAX_WORK_WINDOWS):
             raise WordInput("invalid_settings")
-        reports, ids, rejected, seen = [], [], [], set()
+        reports, ids, rejected, seen = [], [], [], {}
         for i, path in enumerate(opts.files, 1):
             position = f"R{i:02}"
             try:
-                reports.append(read_word(path, seen))
+                suffix = Path(path).suffix.lower() if opts.mixed else ".docx"
+                if suffix == ".txt":
+                    report = core.read_text(path, identities=seen, position=position)
+                elif suffix == ".docx":
+                    report = read_word(path, seen, position)
+                else:
+                    raise WordInput("unsupported_file_extension")
+                reports.append(report)
                 ids.append(position)
             except WordInput as exc:
                 if not opts.skip_unsupported or not str(exc).startswith("unsupported_docx_"):
@@ -174,12 +185,15 @@ def main(argv=None):
                         result[key].append(item)
                 if "work_windows" in partial:
                     result["work_windows"] = partial["work_windows"]
+    except core.DuplicateReport as exc:
+        result["not_assessed"].append({"reason": "duplicate_report_file", "inputs": exc.positions})
     except WordInput as exc:
         result["not_assessed"].append({"input": position, "reason": str(exc)})
     except (ValueError, OSError, KeyError, ET.ParseError, zipfile.BadZipFile,
             RuntimeError, NotImplementedError, EOFError, zlib.error):
         result["not_assessed"].append({"input": position, "reason": "invalid_or_unreadable_docx_input"})
-    result["scope"] = "plain_body_paragraphs_and_manual_breaks_only"
+    result["scope"] = ("utf8_plain_text_and_word_body_lines_only" if opts.mixed
+                       else "plain_body_paragraphs_and_manual_breaks_only")
     print(json.dumps(result, ensure_ascii=False))
     return 2 if result["remaining_pairs"] or result["not_assessed"] else 0
 
