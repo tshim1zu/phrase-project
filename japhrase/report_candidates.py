@@ -1,7 +1,9 @@
 """Local, small-batch similarity triage, not a plagiarism verdict.
 
 Run: python -m japhrase.report_candidates --threshold .90 --exclude template.txt a.txt b.txt
-UTF-8 text files, in argument order R01, R02, ...; output contains no text/paths.
+UTF-8 (including BOM) by default, or explicitly --encoding cp932 for all inputs.
+Mixed encodings are unsupported; no auto-detection or replacement is used.
+Reports are identified as R01, R02, ...; output contains no text or paths.
 Repeated references to the same identifiable local file stop the batch; resubmit it
 once. Separate files with identical contents are still compared.
 Default: compare whole original lines only. --join-adjacent also compares two
@@ -146,7 +148,7 @@ class TextDecodeError(ValueError):
         self.encoding = encoding
 
 
-def read_text(path, *, identities=None, position=None):
+def read_text(path, *, identities=None, position=None, encoding="utf-8-sig"):
     with open(path, "rb") as handle:
         if identities is not None:
             stat = os.fstat(handle.fileno())
@@ -160,27 +162,32 @@ def read_text(path, *, identities=None, position=None):
     if len(data) > MAX_BYTES:
         raise ValueError("input_limit")
     try:
-        return data.decode("utf-8-sig", errors="strict")
+        return data.decode(encoding, errors="strict")
     except UnicodeDecodeError:
-        raise TextDecodeError(position, "utf-8-sig") from None
+        raise TextDecodeError(position, encoding) from None
 
 
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("files", nargs="+", help="UTF-8 reports, anonymized by argument order")
+    cli.add_argument("files", nargs="+", help="local reports, anonymized by argument order")
     cli.add_argument("--threshold", type=float, default=0.90)
-    cli.add_argument("--exclude", help="UTF-8 known template or quotation lines")
+    cli.add_argument("--exclude", help="known template or quotation lines in the selected encoding")
+    cli.add_argument("--encoding", default="utf-8-sig", metavar="{utf-8-sig,cp932}",
+                     help="explicit encoding for all inputs (default: utf-8-sig)")
     cli.add_argument("--join-adjacent", action="store_true", help="also compare adjacent two-line windows")
     cli.add_argument("--show-prevalence", action="store_true",
                      help="include exact normalized line document counts; never filter")
     args = cli.parse_args(argv)
     try:
+        if args.encoding not in ("utf-8-sig", "cp932"):
+            raise ValueError("unsupported_encoding")
         if not 2 <= len(args.files) <= MAX_REPORTS:
             raise ValueError("report_count")
         identities = {}
-        reports = [read_text(path, identities=identities, position=f"R{i:02}")
+        reports = [read_text(path, identities=identities, position=f"R{i:02}",
+                             encoding=args.encoding)
                    for i, path in enumerate(args.files, 1)]
-        exclusions = read_text(args.exclude, position="exclusions").splitlines() if args.exclude else ()
+        exclusions = read_text(args.exclude, position="exclusions", encoding=args.encoding).splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
                        join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence)
     except DuplicateReport as exc:
