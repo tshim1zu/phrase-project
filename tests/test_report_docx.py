@@ -75,3 +75,31 @@ class WordTests(unittest.TestCase):
             code, result = invoke(paths)
             self.assertEqual(code, 2)
             self.assertEqual(result["not_assessed"], [{"input":"R03","reason":"unsupported_docx_body"}])
+
+    def test_opt_in_preserves_original_ids_and_coverage(self):
+        import random
+        rng = random.Random(145)
+        lines = ["".join(rng.choices("あいうえおかきくけこさしすせそたちつてと", k=30))
+                 for _ in range(30)]
+        lines[12] = lines[0]
+        with tempfile.TemporaryDirectory() as root:
+            paths = [Path(root)/f"private-name-{i}.docx" for i in range(30)]
+            for i, path in enumerate(paths):
+                path.write_bytes(package(p(lines[i]) + ("<w:tbl/>" if i == 5 else "")))
+            def run(flags):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = word.main([*flags, *map(str, paths)])
+                return code, json.loads(output.getvalue())
+            code, strict = run([])
+            self.assertEqual((code, strict["completed_pairs"]), (2, 0))
+            code, partial = run(["--skip-unsupported"])
+            self.assertEqual((code, partial["completed_pairs"]), (2, 406))
+            self.assertEqual(len(partial["pair_plan"]), 435)
+            self.assertEqual(len(partial["remaining_pairs"]), 29)
+            self.assertTrue(all("R06" in pair for pair in partial["remaining_pairs"]))
+            self.assertEqual([row["pair"] for row in partial["candidates"]], [["R01", "R13"]])
+            self.assertEqual(partial["not_assessed"], [{"input":"R06","reason":"unsupported_docx_body"}])
+            paths[5].write_bytes(b"not a Word file")
+            code, corrupt = run(["--skip-unsupported"])
+            self.assertEqual((code, corrupt["completed_pairs"]), (2, 0))
