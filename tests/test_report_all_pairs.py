@@ -44,6 +44,40 @@ class AllPairReview(unittest.TestCase):
         self.assertEqual(result["candidates"][0]["pair"], ["R02", "R03"])
         self.assertEqual(result["remaining_pairs"], [["R01", "R02"], ["R01", "R03"]])
 
+    def test_opt_in_multiple_windows_complete_long_inputs_and_default_does_not(self):
+        reports = [chr(0x4e00 + i) * 600 for i in range(30)]
+        reports[12] = reports[0]
+        args = ["--threshold", "1"] + [f"synthetic-{i}" for i in range(30)]
+        for extra, expected, remaining in (([], 2, 430), (["--work-windows", "2"], 2, 425),
+                                            (["--work-windows", "100"], 0, 0)):
+            output = io.StringIO()
+            with patch.object(tool.core, "read_text", side_effect=reports) as read, contextlib.redirect_stdout(output):
+                self.assertEqual(tool.main(extra + args), expected)
+            result = json.loads(output.getvalue())
+            self.assertEqual(read.call_count, 30)
+            self.assertEqual(result["completed_pairs"], 435 - remaining)
+            self.assertEqual(len(result["remaining_pairs"]), remaining)
+            self.assertNotIn("synthetic-", output.getvalue())
+            if not remaining:
+                self.assertEqual(result["work_windows"], {"allowed": 100, "used": 87})
+                self.assertEqual([row["pair"] for row in result["candidates"]], [["R01", "R13"]])
+
+    def test_opt_in_does_not_continue_past_global_candidate_limit(self):
+        reports = ["晴" * 40] * 12
+        result = tool.scan_pairs(reports, tool.plan_pairs(12), threshold=1, work_windows=100)
+        self.assertEqual(len(result["candidates"]), 50)
+        self.assertEqual(result["completed_pairs"], 49)
+        self.assertEqual(len(result["remaining_pairs"]), 17)
+        self.assertEqual(result["not_assessed"][-1]["reason"], "all_pairs_candidate_limit")
+
+    def test_opt_in_does_not_continue_past_a_pair_that_cannot_finish(self):
+        reports = ["晴" * 40 + "\n" + "雨" * 40, "晴" * 40, "雲" * 40]
+        with patch.object(tool.core, "MAX_CELLS", 1):
+            result = tool.scan_pairs(reports, tool.plan_pairs(3), work_windows=10)
+        self.assertEqual(result["completed_pairs"], 0)
+        self.assertEqual(len(result["remaining_pairs"]), 3)
+        self.assertEqual(result["work_windows"]["used"], 1)
+
     def test_exclusions_keep_the_existing_comparison_contract(self):
         template = "定型" * 20
         reports = [template + "\n" + "晴" * 40, template + "\n" + "雨" * 40]
