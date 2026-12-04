@@ -1,0 +1,118 @@
+"""Local, small-batch similarity triage, not a plagiarism verdict.
+
+Run: python -m japhrase.report_candidates --threshold .90 --exclude template.txt a.txt b.txt
+UTF-8 text files, in argument order R01, R02, ...; output contains no text/paths.
+Compare whole original lines only, not arbitrary substrings or wrapped passages.
+NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
+punctuation and width are otherwise retained. Exclusions use exact normalized lines,
+plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
+quotations and common templates can still be flagged; verify sources manually.
+"""
+import argparse
+import json
+import math
+import unicodedata
+from itertools import combinations
+
+from .similarity import SimilarityAnalyzer
+
+MAX_REPORTS = 12
+MAX_BYTES = 24_000
+MAX_LINES = 60
+MAX_CHARS = 600
+MIN_CHARS = 24
+MAX_CELLS = 2_000_000
+MAX_CANDIDATES = 50
+
+
+def normalize(line):
+    return "".join(unicodedata.normalize("NFC", line).casefold().split())
+
+
+def scan(reports, *, threshold=0.90, exclusions=()):
+    if not math.isfinite(threshold) or not 0.5 <= threshold <= 1:
+        raise ValueError("threshold must be between 0.50 and 1.00")
+    if not 2 <= len(reports) <= MAX_REPORTS:
+        raise ValueError("expected 2 to 12 reports")
+    excluded = {normalize(line) for line in exclusions}
+    documents, notes = [], []
+    for i, text in enumerate(reports, 1):
+        tag = f"R{i:02}"
+        if len(text.encode("utf-8")) > MAX_BYTES or len(text.splitlines()) > MAX_LINES:
+            notes.append({"id": tag, "reason": "input_limit"})
+            continue
+        lines = []
+        for number, raw in enumerate(text.splitlines(), 1):
+            line = normalize(raw)
+            if raw.lstrip().startswith(">") or line in excluded or len(line) < MIN_CHARS:
+                continue
+            if len(line) > MAX_CHARS:
+                notes.append({"id": tag, "line": number, "reason": "line_limit"})
+                continue
+            lines.append((number, line))
+        if not lines:
+            notes.append({"id": tag, "reason": "no_eligible_lines"})
+        documents.append((tag, lines))
+    analyzer = SimilarityAnalyzer(method="levenshtein")
+    candidates = []
+    cells = 0
+    for (left, a_lines), (right, b_lines) in combinations(documents, 2):
+        for i, a in a_lines:
+            for j, b in b_lines:
+                longest = max(len(a), len(b))
+                # Exact upper bound on similarity, even with substitutions.
+                if 1 - abs(len(a) - len(b)) / longest < threshold:
+                    continue
+                if a == b:
+                    score = 1.0
+                else:
+                    cost = len(a) * len(b)
+                    if cells + cost > MAX_CELLS:
+                        notes.append({"reason": "work_limit"})
+                        return result(candidates, notes)
+                    cells += cost
+                    score = analyzer.similarity_levenshtein(a, b)
+                if score >= threshold:
+                    candidates.append({"pair": [left, right], "lines": [i, j],
+                                       "distance": round((1 - score) * longest),
+                                       "score": round(score, 6), "status": "要確認"})
+                    if len(candidates) == MAX_CANDIDATES:
+                        notes.append({"reason": "candidate_limit"})
+                        return result(candidates, notes)
+    return result(candidates, notes)
+
+
+def result(candidates, notes):
+    candidates.sort(key=lambda row: (-row["score"], row["pair"], row["lines"]))
+    return {"status": "判定不能を含む" if notes else "候補抽出のみ",
+            "candidates": candidates, "not_assessed": notes}
+
+
+def read_text(path):
+    with open(path, "rb") as handle:
+        data = handle.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("input_limit")
+    return data.decode("utf-8-sig")
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("files", nargs="+", help="UTF-8 reports, anonymized by argument order")
+    cli.add_argument("--threshold", type=float, default=0.90)
+    cli.add_argument("--exclude", help="UTF-8 known template or quotation lines")
+    args = cli.parse_args(argv)
+    try:
+        if not 2 <= len(args.files) <= MAX_REPORTS:
+            raise ValueError("report_count")
+        reports = [read_text(path) for path in args.files]
+        exclusions = read_text(args.exclude).splitlines() if args.exclude else ()
+        outcome = scan(reports, threshold=args.threshold, exclusions=exclusions)
+    except (OSError, UnicodeError, ValueError):
+        outcome = result([], [{"reason": "invalid_or_unreadable_input"}])
+    print(json.dumps(outcome, ensure_ascii=False))
+    return 2 if outcome["not_assessed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
