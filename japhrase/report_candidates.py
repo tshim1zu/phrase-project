@@ -2,6 +2,8 @@
 
 Run: python -m japhrase.report_candidates --threshold .90 --exclude template.txt a.txt b.txt
 UTF-8 text files, in argument order R01, R02, ...; output contains no text/paths.
+Repeated references to the same identifiable local file stop the batch; resubmit it
+once. Separate files with identical contents are still compared.
 Default: compare whole original lines only. --join-adjacent also compares two
 consecutive lines without joining across blank, excluded, or quote lines.
 --show-prevalence reports exact normalized single-line document counts as context
@@ -15,6 +17,7 @@ quotations and common templates can still be flagged; verify sources manually.
 import argparse
 import json
 import math
+import os
 import unicodedata
 from collections import Counter
 from itertools import combinations
@@ -130,8 +133,22 @@ def result(candidates, notes):
             "candidates": candidates, "not_assessed": notes}
 
 
-def read_text(path):
+class DuplicateReport(ValueError):
+    def __init__(self, first, second):
+        super().__init__("duplicate_report_file")
+        self.positions = [first, second]
+
+
+def read_text(path, *, identities=None, position=None):
     with open(path, "rb") as handle:
+        if identities is not None:
+            stat = os.fstat(handle.fileno())
+            # A zero inode gives no reliable file identity on some filesystems.
+            if stat.st_ino:
+                key = (stat.st_dev, stat.st_ino)
+                if key in identities:
+                    raise DuplicateReport(identities[key], position)
+                identities[key] = position
         data = handle.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("input_limit")
@@ -150,10 +167,14 @@ def main(argv=None):
     try:
         if not 2 <= len(args.files) <= MAX_REPORTS:
             raise ValueError("report_count")
-        reports = [read_text(path) for path in args.files]
+        identities = {}
+        reports = [read_text(path, identities=identities, position=f"R{i:02}")
+                   for i, path in enumerate(args.files, 1)]
         exclusions = read_text(args.exclude).splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
                        join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence)
+    except DuplicateReport as exc:
+        outcome = result([], [{"reason": "duplicate_report_file", "inputs": exc.positions}])
     except (OSError, UnicodeError, ValueError):
         outcome = result([], [{"reason": "invalid_or_unreadable_input"}])
     print(json.dumps(outcome, ensure_ascii=False))
