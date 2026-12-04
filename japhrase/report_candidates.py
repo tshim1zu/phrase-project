@@ -139,6 +139,13 @@ class DuplicateReport(ValueError):
         self.positions = [first, second]
 
 
+class TextDecodeError(ValueError):
+    def __init__(self, position, encoding):
+        super().__init__("decode_error")
+        self.position = position
+        self.encoding = encoding
+
+
 def read_text(path, *, identities=None, position=None):
     with open(path, "rb") as handle:
         if identities is not None:
@@ -152,7 +159,10 @@ def read_text(path, *, identities=None, position=None):
         data = handle.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("input_limit")
-    return data.decode("utf-8-sig")
+    try:
+        return data.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError:
+        raise TextDecodeError(position, "utf-8-sig") from None
 
 
 def main(argv=None):
@@ -170,11 +180,14 @@ def main(argv=None):
         identities = {}
         reports = [read_text(path, identities=identities, position=f"R{i:02}")
                    for i, path in enumerate(args.files, 1)]
-        exclusions = read_text(args.exclude).splitlines() if args.exclude else ()
+        exclusions = read_text(args.exclude, position="exclusions").splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
                        join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence)
     except DuplicateReport as exc:
         outcome = result([], [{"reason": "duplicate_report_file", "inputs": exc.positions}])
+    except TextDecodeError as exc:
+        outcome = result([], [{"reason": "decode_error", "input": exc.position,
+                               "encoding": exc.encoding}])
     except (OSError, UnicodeError, ValueError):
         outcome = result([], [{"reason": "invalid_or_unreadable_input"}])
     print(json.dumps(outcome, ensure_ascii=False))
