@@ -14,6 +14,8 @@ too little context. Joined windows do not have a single-line prevalence count.
 On a comparison or candidate limit, pair_coverage distinguishes completed,
 partly checked and unstarted pairs of eligible reports. Completed means only
 the eligible comparison units were examined or safely pruned, not the whole report.
+--pair R01 R02 compares only that anonymous pair; pass the original files in
+the original order to preserve report numbers and prevalence across the batch.
 NFC, case-folding and whitespace removal hide encoding, case and spacing differences;
 punctuation and width are otherwise retained. Exclusions use exact normalized lines,
 plus Markdown quote lines starting with > after leading spaces. Unmarked or edited
@@ -42,11 +44,26 @@ def normalize(line):
     return "".join(unicodedata.normalize("NFC", line).casefold().split())
 
 
-def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_prevalence=False):
+class InvalidPair(ValueError):
+    pass
+
+
+def select_pair(pair, report_count):
+    if pair is None:
+        return None
+    valid_ids = {f"R{i:02}" for i in range(1, report_count + 1)}
+    if len(pair) != 2 or pair[0] == pair[1] or any(tag not in valid_ids for tag in pair):
+        raise InvalidPair("expected two distinct anonymous IDs from the input batch")
+    return tuple(sorted(pair))
+
+
+def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False,
+         show_prevalence=False, pair=None):
     if not math.isfinite(threshold) or not 0.5 <= threshold <= 1:
         raise ValueError("threshold must be between 0.50 and 1.00")
     if not 2 <= len(reports) <= MAX_REPORTS:
         raise ValueError("expected 2 to 12 reports")
+    selected = select_pair(pair, len(reports))
     excluded = {normalize(line) for line in exclusions}
     documents, notes = [], []
     line_counts = Counter()
@@ -88,6 +105,10 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_pr
     candidates = []
     cells = 0
     pairs = list(combinations((doc for doc in documents if doc[1]), 2))
+    if selected is not None:
+        pairs = [p for p in pairs if (p[0][0], p[1][0]) == selected]
+        if not pairs:
+            notes.append({"reason": "selected_pair_no_eligible_units"})
 
     def stop(reason, index, pair_state):
         notes.append({"reason": reason})
@@ -105,6 +126,8 @@ def scan(reports, *, threshold=0.90, exclusions=(), join_adjacent=False, show_pr
 
     def finish():
         outcome = result(candidates, notes)
+        if selected is not None:
+            outcome["selected_pair"] = list(selected)
         if show_prevalence:
             outcome["prevalence"] = {
                 "eligible_reports": eligible_reports,
@@ -194,19 +217,25 @@ def main(argv=None):
     cli.add_argument("--join-adjacent", action="store_true", help="also compare adjacent two-line windows")
     cli.add_argument("--show-prevalence", action="store_true",
                      help="include exact normalized line document counts; never filter")
+    cli.add_argument("--pair", nargs=2, metavar=("R01", "R02"),
+                     help="compare only two original anonymous positions")
     args = cli.parse_args(argv)
     try:
         if args.encoding not in ("utf-8-sig", "cp932"):
             raise ValueError("unsupported_encoding")
         if not 2 <= len(args.files) <= MAX_REPORTS:
             raise ValueError("report_count")
+        selected = select_pair(args.pair, len(args.files))
         identities = {}
         reports = [read_text(path, identities=identities, position=f"R{i:02}",
                              encoding=args.encoding)
                    for i, path in enumerate(args.files, 1)]
         exclusions = read_text(args.exclude, position="exclusions", encoding=args.encoding).splitlines() if args.exclude else ()
         outcome = scan(reports, threshold=args.threshold, exclusions=exclusions,
-                       join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence)
+                       join_adjacent=args.join_adjacent, show_prevalence=args.show_prevalence,
+                       pair=selected)
+    except InvalidPair:
+        outcome = result([], [{"reason": "invalid_pair"}])
     except DuplicateReport as exc:
         outcome = result([], [{"reason": "duplicate_report_file", "inputs": exc.positions}])
     except TextDecodeError as exc:
