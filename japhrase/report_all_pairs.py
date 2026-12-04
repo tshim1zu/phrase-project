@@ -5,6 +5,9 @@ Pass files in the same order on retry. --from-pair R01 R02 starts at that pair;
 earlier pairs remain unverified by the new run. Uses existing whole-line comparison.
 One invocation keeps the existing edit-distance budget and 50-candidate cap.
 A conservative size bound may stop early; remaining pairs are not cleared.
+--work-windows 100 explicitly permits up to 100 consecutive bounded windows
+in the same invocation, with identical in-memory inputs and one 50-item cap.
+It does not continue past a pair the comparison itself cannot finish.
 No report contents, filenames, or plagiarism verdicts are returned.
 """
 import argparse
@@ -15,6 +18,7 @@ from itertools import combinations
 from . import report_candidates as core
 
 MAX_REPORTS = 30
+MAX_WORK_WINDOWS = 100
 
 
 def plan_pairs(count):
@@ -28,7 +32,7 @@ def new_result(plan):
             "remaining_pairs": list(plan), "candidates": [], "not_assessed": []}
 
 
-def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0):
+def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0, work_windows=1):
     outcome = new_result(plan)
     candidates, notes = outcome["candidates"], outcome["not_assessed"]
     # Every candidate unit is a normalized whole original line. The product
@@ -37,6 +41,9 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0):
     sizes = [sum(len(core.normalize(line)) for line in text.splitlines()) for text in reports]
     available = core.MAX_CELLS
     completed = set()
+    windows_used = 1
+    if work_windows > 1:
+        outcome["work_windows"] = {"allowed": work_windows, "used": windows_used}
     if start:
         notes.append({"reason": "earlier_pairs_not_in_this_run", "pairs": start})
     for index, pair in enumerate(plan[start:], start):
@@ -45,8 +52,12 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0):
         # If a single pair has a pessimistic bound above the full budget,
         # it may spend the whole invocation budget (the core still enforces it).
         if index != start and upper_bound > available:
-            notes.append({"reason": "all_pairs_work_limit", "pair": pair})
-            break
+            if windows_used == work_windows:
+                notes.append({"reason": "all_pairs_work_limit", "pair": pair})
+                break
+            windows_used += 1
+            available = core.MAX_CELLS
+            outcome["work_windows"]["used"] = windows_used
         available -= min(upper_bound, available)
         answer = core.scan([reports[i], reports[j]], threshold=threshold, exclusions=exclusions)
         for row in answer["candidates"][:core.MAX_CANDIDATES - len(candidates)]:
@@ -63,6 +74,10 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0):
             break
         if not answer["not_assessed"]:
             completed.add(pair)
+        elif work_windows > 1:
+            # Not a global-window stop: restarting the same pair unchanged
+            # cannot resolve its own window/cell/candidate limitations.
+            break
     outcome["completed_pairs"] = len(completed)
     outcome["remaining_pairs"] = [pair for pair in plan if pair not in completed]
     if not outcome["remaining_pairs"]:
@@ -77,6 +92,8 @@ def main(argv=None):
     parser.add_argument("--exclude", help="local template file")
     parser.add_argument("--encoding", default="utf-8-sig", metavar="{utf-8-sig,cp932}")
     parser.add_argument("--from-pair", nargs=2, metavar=("R01", "R02"))
+    parser.add_argument("--work-windows", type=int, default=1, metavar="N",
+                        help=f"explicitly run up to N bounded windows (1–{MAX_WORK_WINDOWS})")
     args = parser.parse_args(argv)
     outcome = new_result([])
     try:
@@ -86,13 +103,16 @@ def main(argv=None):
             raise ValueError("invalid_threshold")
         if args.encoding not in ("utf-8-sig", "cp932"):
             raise ValueError("invalid_encoding")
+        if not 1 <= args.work_windows <= MAX_WORK_WINDOWS:
+            raise ValueError("invalid_work_windows")
         start = plan.index(tuple(sorted(args.from_pair))) if args.from_pair else 0
         identities = {}
         reports = [core.read_text(path, identities=identities, position=f"R{i:02}",
                                   encoding=args.encoding) for i, path in enumerate(args.files, 1)]
         exclusions = (core.read_text(args.exclude, position="exclusions", encoding=args.encoding)
                       .splitlines() if args.exclude else ())
-        outcome = scan_pairs(reports, plan, threshold=args.threshold, exclusions=exclusions, start=start)
+        outcome = scan_pairs(reports, plan, threshold=args.threshold, exclusions=exclusions, start=start,
+                             work_windows=args.work_windows)
     except core.DuplicateReport as exc:
         outcome["not_assessed"].append({"reason": "duplicate_report_file", "inputs": exc.positions})
     except core.TextDecodeError as exc:
