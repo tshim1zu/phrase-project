@@ -135,3 +135,27 @@ class WordTests(unittest.TestCase):
             paths[0].write_bytes(b"broken zip")
             code, bad = run(["--mixed","--skip-unsupported"], [paths[0], paths[2]])
             self.assertEqual((code, bad["completed_pairs"]), (2, 0))
+
+    def test_cp932_is_explicit_and_only_decodes_mixed_txt_reports(self):
+        common = "これは提出者全員に配布した共通の課題文です。"
+        line = "身近な観測から問いを立てて別の条件でも同じ結果になるかを調べました。"
+        with tempfile.TemporaryDirectory() as root:
+            doc, txt, tpl = (Path(root)/p for p in ("a.docx", "b.txt", "template.txt"))
+            doc.write_bytes(package(p(common)+p(line)))
+            txt.write_bytes((common+"\n"+line).encode("cp932"))
+            tpl.write_text(common, encoding="utf-8")
+            def run(flags):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = word.main([*flags, "--exclude", str(tpl), str(doc), str(txt)])
+                return rc, json.loads(out.getvalue())
+            rc, result = run(["--mixed"])
+            self.assertEqual((rc, result["completed_pairs"]), (2, 0))
+            self.assertEqual(result["not_assessed"][0]["input"], "R02")
+            rc, result = run(["--mixed", "--text-encoding", "cp932"])
+            self.assertEqual((rc, result["completed_pairs"]), (0, 1))
+            self.assertEqual([(x["lines"],x["distance"]) for x in result["candidates"]], [([2,2],0)])
+            txt.write_bytes(b"\x81")
+            rc, result = run(["--mixed", "--text-encoding", "cp932"])
+            self.assertEqual((rc, result["completed_pairs"]), (2, 0))
+            self.assertEqual(result["not_assessed"][0]["input"], "R02")
