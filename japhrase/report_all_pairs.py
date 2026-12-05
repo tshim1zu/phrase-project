@@ -8,17 +8,28 @@ A conservative size bound may stop early; remaining pairs are not cleared.
 --work-windows 100 explicitly permits up to 100 consecutive bounded windows
 in the same invocation, with identical in-memory inputs and one 50-item cap.
 It does not continue past a pair the comparison itself cannot finish.
-No report contents, filenames, or plagiarism verdicts are returned.
+Use --expected-reports N with the independently planned count to catch omitted\nfiles before scanning. A matching count does not verify document membership.
+--expected-roster PLAN reads an independently prepared, local JSON array of 2–30
+lowercase SHA-256 strings, one per original file (repeats allowed). An exact
+byte match is required before comparisons. This command never creates a plan or
+verifies when one was made. Keep the plan local. `accepted` counts decoded
+files. A roster-checked run verifies membership in the supplied plan only.\nNo report contents, filenames, or plagiarism verdicts are returned.
 """
 import argparse
+import hashlib
 import json
 import math
+import os
+import re
+from collections import Counter
 from itertools import combinations
 
 from . import report_candidates as core
 
 MAX_REPORTS = 30
 MAX_WORK_WINDOWS = 100
+MAX_ROSTER_BYTES = 4096
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def plan_pairs(count):
@@ -85,9 +96,45 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0, work_win
     return outcome
 
 
+def read_roster(path):
+    with open(path, "rb") as handle:
+        raw = handle.read(MAX_ROSTER_BYTES + 1)
+    if len(raw) > MAX_ROSTER_BYTES:
+        raise ValueError("roster exceeded byte limit")
+    hashes = json.loads(raw)
+    if not isinstance(hashes, list) or not 2 <= len(hashes) <= MAX_REPORTS or not all(
+        isinstance(value, str) and SHA256.fullmatch(value) for value in hashes
+    ):
+        raise ValueError("invalid roster format")
+    return hashes
+
+
+def read_fingerprinted(path, identities, position, encoding):
+    # Hash the exact same bounded bytes we decode into the comparison input.
+    # A second open here would allow changes between checking and comparing.
+    with open(path, "rb") as handle:
+        stat = os.fstat(handle.fileno())
+        if stat.st_ino:
+            key = (stat.st_dev, stat.st_ino)
+            if key in identities:
+                raise core.DuplicateReport(identities[key], position)
+            identities[key] = position
+        data = handle.read(core.MAX_BYTES + 1)
+    if len(data) > core.MAX_BYTES:
+        raise ValueError("input_limit")
+    try:
+        report = data.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        raise core.TextDecodeError(position, encoding) from None
+    return report, hashlib.sha256(data).hexdigest()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+")
+    parser.add_argument("--expected-reports", type=int, metavar="N",
+                        help="independently planned report count (2–30)")
+    parser.add_argument("--expected-roster", metavar="PLAN", help="local predeclared JSON array of SHA-256 strings")
     parser.add_argument("--threshold", type=float, default=.90)
     parser.add_argument("--exclude", help="local template file")
     parser.add_argument("--encoding", default="utf-8-sig", metavar="{utf-8-sig,cp932}")
@@ -96,9 +143,26 @@ def main(argv=None):
                         help=f"explicitly run up to N bounded windows (1–{MAX_WORK_WINDOWS})")
     args = parser.parse_args(argv)
     outcome = new_result([])
+    reports = []
+    expected = args.expected_reports
+    remaining = None
     try:
-        plan = plan_pairs(len(args.files))
+        if args.expected_roster is not None:
+            try:
+                roster = read_roster(args.expected_roster)
+            except (OSError, ValueError):
+                outcome["not_assessed"].append({"reason": "invalid_or_unreadable_roster"})
+                return finish(outcome, args, reports, expected)
+            expected = len(roster)
+            remaining = Counter(roster)
+        plan = plan_pairs(len(args.files) if expected is None else expected)
         outcome = new_result(plan)
+        if remaining is not None and args.expected_reports not in (None, expected):
+            outcome["not_assessed"].append({"reason": "roster_count_conflict"})
+            return finish(outcome, args, reports, expected)
+        if expected is not None and expected != len(args.files):
+            outcome["not_assessed"].append({"reason": "report_count_mismatch"})
+            return finish(outcome, args, reports, expected)
         if not math.isfinite(args.threshold) or not .5 <= args.threshold <= 1:
             raise ValueError("invalid_threshold")
         if args.encoding not in ("utf-8-sig", "cp932"):
@@ -107,8 +171,23 @@ def main(argv=None):
             raise ValueError("invalid_work_windows")
         start = plan.index(tuple(sorted(args.from_pair))) if args.from_pair else 0
         identities = {}
-        reports = [core.read_text(path, identities=identities, position=f"R{i:02}",
-                                  encoding=args.encoding) for i, path in enumerate(args.files, 1)]
+        unexpected = []
+        for i, path in enumerate(args.files, 1):
+            position = f"R{i:02}"
+            if remaining is None:
+                reports.append(core.read_text(path, identities=identities, position=position,
+                                              encoding=args.encoding))
+                continue
+            report, fingerprint = read_fingerprinted(path, identities, position, args.encoding)
+            reports.append(report)
+            if remaining[fingerprint]:
+                remaining[fingerprint] -= 1
+            else:
+                unexpected.append(position)
+        if unexpected:
+            outcome["not_assessed"].append({"reason": "roster_mismatch", "unexpected_inputs": unexpected,
+                                            "missing_count": sum(remaining.values())})
+            return finish(outcome, args, reports, expected)
         exclusions = (core.read_text(args.exclude, position="exclusions", encoding=args.encoding)
                       .splitlines() if args.exclude else ())
         outcome = scan_pairs(reports, plan, threshold=args.threshold, exclusions=exclusions, start=start,
@@ -120,6 +199,13 @@ def main(argv=None):
                                         "encoding": exc.encoding})
     except (OSError, ValueError):
         outcome["not_assessed"].append({"reason": "invalid_or_unreadable_input"})
+    return finish(outcome, args, reports, expected)
+
+
+def finish(outcome, args, reports, expected):
+    if args.expected_reports is not None or args.expected_roster is not None:
+        outcome["report_counts"] = {"planned": expected,
+                                    "provided": len(args.files), "accepted": len(reports)}
     print(json.dumps(outcome, ensure_ascii=False))
     return 2 if outcome["remaining_pairs"] or outcome["not_assessed"] else 0
 
