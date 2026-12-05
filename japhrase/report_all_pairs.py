@@ -7,13 +7,15 @@ One invocation keeps the existing edit-distance budget and 50-candidate cap.
 A conservative size bound may stop early; remaining pairs are not cleared.
 --work-windows 100 explicitly permits up to 100 consecutive bounded windows
 in the same invocation, with identical in-memory inputs and one 50-item cap.
-It does not continue past a pair the comparison itself cannot finish.
+Blank reports are set aside before scanning. It does not continue past a
+nonblank pair the comparison itself cannot finish.
 Use --expected-reports N with the independently planned count to catch omitted\nfiles before scanning. A matching count does not verify document membership.
 --expected-roster PLAN reads an independently prepared, local JSON array of 2–30
 lowercase SHA-256 strings, one per original file (repeats allowed). An exact
 byte match is required before comparisons. This command never creates a plan or
 verifies when one was made. Keep the plan local. `accepted` counts decoded
-files. A roster-checked run verifies membership in the supplied plan only.\nNo report contents, filenames, or plagiarism verdicts are returned.
+files, including blanks. A roster-checked run verifies membership in the supplied
+plan only. Empty or whitespace-only reports leave their pairs unassessed.\nNo report contents, filenames, or plagiarism verdicts are returned.
 """
 import argparse
 import hashlib
@@ -50,6 +52,8 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0, work_win
     # of total normalized characters bounds all edit-distance cell charges
     # even when the existing scanner excludes some lines or prunes pairs.
     sizes = [sum(len(core.normalize(line)) for line in text.splitlines()) for text in reports]
+    blank = {i for i, size in enumerate(sizes) if not size}
+    notes.extend({"id": f"R{i + 1:02}", "reason": "blank_report"} for i in sorted(blank))
     available = core.MAX_CELLS
     completed = set()
     windows_used = 1
@@ -57,18 +61,22 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0, work_win
         outcome["work_windows"] = {"allowed": work_windows, "used": windows_used}
     if start:
         notes.append({"reason": "earlier_pairs_not_in_this_run", "pairs": start})
-    for index, pair in enumerate(plan[start:], start):
+    attempted = False
+    for pair in plan[start:]:
         i, j = (int(tag[1:]) - 1 for tag in pair)
+        if i in blank or j in blank:
+            continue
         upper_bound = sizes[i] * sizes[j]
         # If a single pair has a pessimistic bound above the full budget,
         # it may spend the whole invocation budget (the core still enforces it).
-        if index != start and upper_bound > available:
+        if attempted and upper_bound > available:
             if windows_used == work_windows:
                 notes.append({"reason": "all_pairs_work_limit", "pair": pair})
                 break
             windows_used += 1
             available = core.MAX_CELLS
             outcome["work_windows"]["used"] = windows_used
+        attempted = True
         available -= min(upper_bound, available)
         answer = core.scan([reports[i], reports[j]], threshold=threshold, exclusions=exclusions)
         for row in answer["candidates"][:core.MAX_CANDIDATES - len(candidates)]:
