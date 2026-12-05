@@ -6,8 +6,10 @@ manual line breaks become comparison lines; tabs become whitespace. Positions
 are extracted text lines, not page numbers. This is not a rendered-page audit.
 Headers/footers, notes, comments, tracked changes, tables, ruby, fields, drawings
 and hyperlinks are not compared: if present in the supported body/package
-checks the entire batch is declined. Metadata and style definitions are never
-compared. Verify any candidate locally in the original document.
+checks the entire batch is declined by default. --skip-unsupported also sets
+aside Word reports with empty or whitespace-only body text, leaving their pairs
+unassessed. Oversize and damaged inputs still stop the batch. Metadata and style
+definitions are never compared. Verify any candidate in the original document.
 """
 import argparse
 import io
@@ -98,8 +100,10 @@ def paragraphs(raw):
                     raise WordInput("unsupported_docx_run")
         lines.append("".join(words))
     text = "\n".join(lines)
-    if not text.strip() or len(text.encode("utf-8")) > core.MAX_BYTES:
-        raise WordInput("empty_or_oversize_docx_body")
+    if len(text.encode("utf-8")) > core.MAX_BYTES:
+        raise WordInput("docx_body_limit")
+    if not text.strip():
+        raise WordInput("empty_docx_body")
     return text
 
 
@@ -126,7 +130,7 @@ def main(argv=None):
     parser.add_argument("--exclude", help="UTF-8 plain text, one template line per line")
     parser.add_argument("--work-windows", type=int, default=1)
     parser.add_argument("--skip-unsupported", action="store_true",
-                        help="compare readable body paragraphs; leave every pair involving unsupported markup unassessed")
+                        help="leave pairs with unsupported markup or empty Word body text unassessed")
     parser.add_argument("--mixed", action="store_true",
                         help="also read .txt reports; keep one shared pair plan")
     parser.add_argument("--text-encoding", choices=("utf-8-sig", "cp932"), default="utf-8-sig",
@@ -156,9 +160,12 @@ def main(argv=None):
                 reports.append(report)
                 ids.append(position)
             except WordInput as exc:
-                if not opts.skip_unsupported or not str(exc).startswith("unsupported_docx_"):
+                reason = str(exc)
+                if not opts.skip_unsupported or not (
+                    reason.startswith("unsupported_docx_") or reason == "empty_docx_body"
+                ):
                     raise
-                rejected.append({"input": position, "reason": str(exc)})
+                rejected.append({"input": position, "reason": reason})
         position = "exclusions"
         exclude = core.read_text(opts.exclude).splitlines() if opts.exclude else ()
         if not rejected:
