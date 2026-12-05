@@ -22,6 +22,42 @@ class AllPairReview(unittest.TestCase):
         self.assertEqual(result["remaining_pairs"], [])
         self.assertEqual([row["pair"] for row in result["candidates"]], [("R01", "R13")])
 
+    def test_blank_report_leaves_only_its_pairs_unassessed(self):
+        for empty in ("", " \t\n\u3000"):
+            for windows in (1, 2):
+                with self.subTest(empty=empty, windows=windows):
+                    result = tool.scan_pairs([empty, "晴" * 40, "晴" * 40], tool.plan_pairs(3),
+                                             threshold=1, work_windows=windows)
+                    self.assertEqual(result["status"], "判定不能を含む")
+                    self.assertEqual(result["completed_pairs"], 1)
+                    self.assertEqual(result["remaining_pairs"], [("R01", "R02"), ("R01", "R03")])
+                    self.assertEqual([row["pair"] for row in result["candidates"]], [("R02", "R03")])
+                    self.assertEqual(result["not_assessed"], [{"id": "R01", "reason": "blank_report"}])
+
+    def test_exact_roster_does_not_clear_blank_comparison(self):
+        inputs = {"synthetic.txt": "晴".encode() * 40, "blank.txt": "\u3000\n".encode("utf-8-sig")}
+        plan = json.dumps([hashlib.sha256(raw).hexdigest() for raw in inputs.values()]).encode()
+        raw_data = dict(inputs, plan=plan)
+        class Bytes(io.BytesIO):
+            def __init__(self, path):
+                super().__init__(raw_data[path])
+                self.fd = ord(path[0])
+
+            def fileno(self):
+                return self.fd
+
+        output = io.StringIO()
+        with patch.object(tool, "open", side_effect=lambda path, mode: Bytes(path), create=True), \
+             patch.object(tool.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=0, st_ino=fd)), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(tool.main(["--expected-roster", "plan", *inputs]), 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["report_counts"], {"planned": 2, "provided": 2, "accepted": 2})
+        self.assertEqual(result["completed_pairs"], 0)
+        self.assertEqual(result["remaining_pairs"], [["R01", "R02"]])
+        self.assertEqual(result["not_assessed"], [{"id": "R02", "reason": "blank_report"}])
+        self.assertNotIn("blank.txt", output.getvalue())
+
     def test_expected_count_blocks_an_omission_before_reading(self):
         inputs = ["synthetic-first", "synthetic-second"]
         output = io.StringIO()
