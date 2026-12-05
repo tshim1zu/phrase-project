@@ -1,5 +1,6 @@
 """Synthetic Word packages; no student files, macros, or external resources."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from japhrase import report_docx as word
 
@@ -137,6 +139,74 @@ class WordTests(unittest.TestCase):
                 rc, result = run(["--skip-unsupported"], data)
                 self.assertEqual((rc, result["completed_pairs"], result["candidates"]), (2, 0, []))
                 self.assertEqual(result["not_assessed"], [{"input": "R02", "reason": reason}])
+
+    def test_mixed_roster_verifies_same_raw_bytes_before_parsing_or_skipping(self):
+        line = "身近な観測から問いを立てて別の条件でも同じ結果になるかを調べました。"
+        docx = package(p(line))
+        # Exact same visible text, but a different original package.
+        replaced = package(p(line), extra="docProps/core.xml")
+        blank = package(p("　"))
+        text = line.encode("cp932")
+
+        with tempfile.TemporaryDirectory() as root:
+            doc, txt, empty, plan = (Path(root) / name for name in
+                                     ("private.docx", "private.txt", "empty.docx", "roster.json"))
+            doc.write_bytes(docx)
+            txt.write_bytes(text)
+            empty.write_bytes(blank)
+
+            def declare(*items):
+                plan.write_text(json.dumps([hashlib.sha256(raw).hexdigest() for raw in items]),
+                                encoding="utf-8")
+
+            def invoke(*paths, flags=()):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status = word.main(["--mixed", "--text-encoding", "cp932", "--expected-roster",
+                                        str(plan), *flags, *map(str, paths)])
+                raw = out.getvalue()
+                for private in ("private", "empty.docx", "roster.json", line, hashlib.sha256(docx).hexdigest()):
+                    self.assertNotIn(private, raw)
+                return status, json.loads(raw)
+
+            declare(text, docx)  # Plan order differs from CLI order.
+            with patch.object(word, "read_input_bytes", wraps=word.read_input_bytes) as read, \
+                 patch.object(word, "paragraphs", wraps=word.paragraphs) as parse:
+                rc, matched = invoke(doc, txt)
+                self.assertEqual(read.call_count, 2)
+                parse.assert_called_once_with(docx)
+            self.assertEqual((rc, matched["completed_pairs"]), (0, 1))
+            self.assertEqual(matched["roster_counts"], {"planned": 2, "provided": 2, "fingerprinted": 2})
+
+            with patch.object(word, "read_input_bytes") as read:
+                rc, short = invoke(doc)
+                read.assert_not_called()
+            self.assertEqual((rc, short["completed_pairs"]), (2, 0))
+            self.assertEqual(short["not_assessed"], [{"reason": "report_count_mismatch"}])
+            self.assertEqual(short["remaining_pairs"], [["R01", "R02"]])
+
+            declare(text, docx, blank)
+            with patch.object(word, "paragraphs") as parse:
+                doc.write_bytes(replaced)
+                rc, mismatch = invoke(doc, empty, txt, flags=["--skip-unsupported"])
+                parse.assert_not_called()
+            self.assertEqual((rc, mismatch["completed_pairs"], mismatch["candidates"]), (2, 0, []))
+            self.assertEqual(mismatch["not_assessed"],
+                             [{"reason": "roster_mismatch", "missing_count": 1, "unexpected_count": 1}])
+            self.assertEqual(len(mismatch["remaining_pairs"]), 3)
+
+            doc.write_bytes(docx)
+            rc, partial = invoke(doc, empty, txt, flags=["--skip-unsupported"])
+            self.assertEqual((rc, partial["completed_pairs"]), (2, 1))
+            self.assertEqual(partial["remaining_pairs"], [["R01", "R02"], ["R02", "R03"]])
+            self.assertEqual(partial["not_assessed"], [{"input": "R02", "reason": "empty_docx_body"}])
+            self.assertEqual([r["pair"] for r in partial["candidates"]], [["R01", "R03"]])
+
+            # Separate files with identical bytes occupy separate plan slots.
+            empty.write_bytes(docx)
+            declare(docx, text, docx)
+            rc, copies = invoke(doc, txt, empty)
+            self.assertEqual((rc, copies["completed_pairs"]), (0, 3))
 
     def test_mixed_compares_across_formats_with_template_and_stable_ids(self):
         common = "提出のときは以下の課題について自分の言葉で十分に説明してください。"

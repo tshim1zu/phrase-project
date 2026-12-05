@@ -213,6 +213,18 @@ python -m japhrase.report_all_pairs --expected-roster 'C:\採点\固定 予定.j
 予定JSONも教材・提出物と同じくローカルに保管してください。CLIは一覧を作成した時刻や正本自体の正しさは検証しません。
 入力がすべてCP932なら比較コマンドに `--encoding cp932` を足してください。文字コードを変換してバイトが変わったファイルは別物として扱います。
 
+Wordとテキストの混在を調べるときも同じ形式の予定一覧を使えます。上の作成例の `files = ...` を以下に替え、正本の `.docx` と `.txt` の両方を対象にします。テキスト抽出後ではなく、Wordファイルそのもののバイトを照合します。
+
+```python
+files = sorted(f for f in root.iterdir() if f.is_file() and f.suffix.lower() in {'.docx', '.txt'})
+```
+
+```powershell
+python -m japhrase.report_docx --mixed --expected-roster 'C:\採点\固定 予定.json' 'C:\採点\比較用\A.docx' 'C:\採点\比較用\B.txt'
+```
+
+Wordだけなら `--mixed` は不要です。予定照合は `--skip-unsupported` より先に全件行われます。照合に合っていても、比較できない文書を含む組は未比較のままです。
+
 ### 時系列で語彙の変化を追う
 
 章ごと・月ごとにテキストを並べて、語彙がどう変化しているか。
