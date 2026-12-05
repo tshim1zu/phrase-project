@@ -177,7 +177,7 @@ text_1 と text_2 は類似、text_3 は完全に別。
 
 予定本数だけでは、違うファイルを同じ本数選んだ場合に気づけません。
 比較用ファイルを選ぶ**前に**、対象の課題だけを含む正本フォルダから、PowerShellで予定一覧をローカルに作ります。
-以下は同じ文字コードの `.txt` 2〜30本用です。正本フォルダと保存先は自分の端末のパスに置き換えてください。
+以下は正本フォルダの直下にある、同じ文字コードの `.txt` 2〜30本用です。正本フォルダと保存先は自分の端末のパスに置き換えてください。対応する提出物がサブフォルダにあれば、予定一覧は作らず停止します。その場合は全件を同じ階層に書き出すか、独立に確定した正本ファイルの一覧から予定を作ってください。
 
 ```powershell
 $makePlan = @'
@@ -186,7 +186,11 @@ import hashlib, json, pathlib, sys
 root, output = map(pathlib.Path, sys.argv[1:3])
 if not root.is_dir():
     raise SystemExit('Authoritative folder not found.')
-files = sorted(f for f in root.glob('*.txt') if f.is_file())
+suffixes = {'.txt'}
+if any(f.parent != root and f.suffix.lower() in suffixes and f.is_file()
+       for f in root.rglob('*')):
+    raise SystemExit('Supported reports in a subfolder. Use a complete flat export.')
+files = sorted(f for f in root.iterdir() if f.suffix.lower() in suffixes and f.is_file())
 if not 2 <= len(files) <= 30:
     raise SystemExit('Expected 2 to 30 reports in the authoritative folder.')
 fingerprints = [hashlib.sha256(f.read_bytes()).hexdigest() for f in files]
@@ -197,7 +201,7 @@ print(f'Fixed {len(files)} reports.')
 python -c $makePlan 'C:\採点\正本 提出' 'C:\採点\固定 予定.json'
 ```
 
-JaPhraseを使えるPython環境で、表示件数を確かめてから比較用ファイルを別に選んで渡します。
+JaPhraseを使えるPython環境で、表示件数を提出システムなどで独立に確認した対象件数と照合してから、比較用ファイルを別に選んで渡します。
 既に作った予定一覧を、比較用に選んだファイルから作り直さないでください。
 
 ```powershell
@@ -213,17 +217,17 @@ python -m japhrase.report_all_pairs --expected-roster 'C:\採点\固定 予定.j
 予定JSONも教材・提出物と同じくローカルに保管してください。CLIは一覧を作成した時刻や正本自体の正しさは検証しません。
 入力がすべてCP932なら比較コマンドに `--encoding cp932` を足してください。文字コードを変換してバイトが変わったファイルは別物として扱います。
 
-Wordとテキストの混在を調べるときも同じ形式の予定一覧を使えます。上の作成例の `files = ...` を以下に替え、正本の `.docx` と `.txt` の両方を対象にします。テキスト抽出後ではなく、Wordファイルそのもののバイトを照合します。
+Wordとテキストの混在を調べるときも同じ形式の予定一覧を使えます。上の作成例の `suffixes = ...` を以下に替えます。正本の `.docx` と `.txt` の両方が、直下の収集とサブフォルダの検査の対象になります。テキスト抽出後ではなく、Wordファイルそのもののバイトを照合します。
 
 ```python
-files = sorted(f for f in root.iterdir() if f.is_file() and f.suffix.lower() in {'.docx', '.txt'})
+suffixes = {'.docx', '.txt'}
 ```
 
 ```powershell
 python -m japhrase.report_docx --mixed --expected-roster 'C:\採点\固定 予定.json' 'C:\採点\比較用\A.docx' 'C:\採点\比較用\B.txt'
 ```
 
-Wordだけなら `--mixed` は不要です。予定照合は `--skip-unsupported` より先に全件行われます。照合に合っていても、比較できない文書を含む組は未比較のままです。
+Wordだけなら `suffixes = {'.docx'}` とし、比較時の `--mixed` は不要です。予定照合は `--skip-unsupported` より先に全件行われます。照合に合っていても、比較できない文書を含む組は未比較のままです。
 
 ### 時系列で語彙の変化を追う
 
