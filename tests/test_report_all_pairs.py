@@ -1,8 +1,10 @@
 """Synthetic contract for the bounded cross-batch review entry point."""
 import contextlib
+import hashlib
 import io
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from japhrase import report_all_pairs as tool
@@ -47,6 +49,60 @@ class AllPairReview(unittest.TestCase):
                 self.assertEqual(result["report_counts"], {"planned": 3, "provided": 3, "accepted": accepted})
                 self.assertEqual(result["completed_pairs"], 3 if rc == 0 else 0)
                 self.assertEqual(result["candidates"], [])
+
+    def test_expected_roster_uses_exact_input_bytes_without_reopening(self):
+        rows = {name: (letter * 40).encode() for name, letter in zip("abcd", "晴雨雪雲")}
+        for expected, selected, rc, compared in (
+            ("abc", "abc", 0, 3),
+            ("abc", "abd", 2, 0),
+            ("aab", "aeb", 0, 3),
+            ("abc", "aec", 2, 0),
+        ):
+            with self.subTest(expected=expected, selected=selected):
+                data = {**rows, "e": rows["a"], "plan": json.dumps([
+                    hashlib.sha256(rows[key]).hexdigest() for key in expected
+                ]).encode()}
+                names = []
+                failed = io.StringIO()
+                class Bytes(io.BytesIO):
+                    def __init__(self, path):
+                        super().__init__(data[path])
+                        self.fd = ord(path[0])
+
+                    def fileno(self):
+                        return self.fd
+
+                def local_open(path, mode):
+                    names.append(path)
+                    return Bytes(path)
+
+                with patch.object(tool, "open", side_effect=local_open, create=True), patch.object(
+                    tool.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=0, st_ino=fd)
+                ), contextlib.redirect_stdout(failed):
+                    self.assertEqual(tool.main(["--expected-roster", "plan", *selected]), rc)
+                self.assertEqual(names, ["plan", *selected])
+                result = json.loads(failed.getvalue())
+                self.assertEqual(result["completed_pairs"], compared)
+                for digest in json.loads(data["plan"]):
+                    self.assertNotIn(digest, failed.getvalue())
+                if rc:
+                    self.assertEqual(result["not_assessed"][0]["reason"], "roster_mismatch")
+                    self.assertEqual(result["not_assessed"][0]["missing_count"], 1)
+                    self.assertEqual(result["not_assessed"][0]["unexpected_inputs"],
+                                     ["R03" if selected == "abd" else "R02"])
+                    self.assertEqual(len(result["remaining_pairs"]), 3)
+
+    def test_conflicting_count_prevents_reading_reports(self):
+        fingerprint = "a" * 64
+        roster = json.dumps([fingerprint] * 3).encode()
+        output = io.StringIO()
+        with patch.object(tool, "open", return_value=io.BytesIO(roster), create=True) as read, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(tool.main(["--expected-roster", "plan", "--expected-reports", "2", "a", "b", "c"]), 2)
+        read.assert_called_once_with("plan", "rb")
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["report_counts"], {"planned": 3, "provided": 3, "accepted": 0})
+        self.assertEqual(result["not_assessed"], [{"reason": "roster_count_conflict"}])
 
     def test_budget_does_not_turn_unreviewed_pairs_into_success(self):
         reports = ["晴" * 40, "晴" * 40, "雨" * 40]
