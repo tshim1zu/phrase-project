@@ -20,6 +20,34 @@ class AllPairReview(unittest.TestCase):
         self.assertEqual(result["remaining_pairs"], [])
         self.assertEqual([row["pair"] for row in result["candidates"]], [("R01", "R13")])
 
+    def test_expected_count_blocks_an_omission_before_reading(self):
+        inputs = ["synthetic-first", "synthetic-second"]
+        output = io.StringIO()
+        with patch.object(tool.core, "read_text") as read, contextlib.redirect_stdout(output):
+            self.assertEqual(tool.main(["--expected-reports", "3"] + inputs), 2)
+            read.assert_not_called()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["report_counts"], {"planned": 3, "provided": 2, "accepted": 0})
+        self.assertEqual(result["completed_pairs"], 0)
+        self.assertEqual(len(result["remaining_pairs"]), 3)
+        self.assertEqual(result["not_assessed"], [{"reason": "report_count_mismatch"}])
+        self.assertNotIn("synthetic", output.getvalue())
+
+    def test_expected_count_can_finish_or_report_a_read_failure(self):
+        args = ["--expected-reports", "3", "a", "b", "c"]
+        for texts, rc, accepted in (
+            (["晴" * 40, "雨" * 40, "雪" * 40], 0, 3),
+            (["晴" * 40, OSError()], 2, 1),
+        ):
+            with self.subTest(rc=rc):
+                output = io.StringIO()
+                with patch.object(tool.core, "read_text", side_effect=texts), contextlib.redirect_stdout(output):
+                    self.assertEqual(tool.main(args), rc)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["report_counts"], {"planned": 3, "provided": 3, "accepted": accepted})
+                self.assertEqual(result["completed_pairs"], 3 if rc == 0 else 0)
+                self.assertEqual(result["candidates"], [])
+
     def test_budget_does_not_turn_unreviewed_pairs_into_success(self):
         reports = ["晴" * 40, "晴" * 40, "雨" * 40]
         plan = tool.plan_pairs(len(reports))
