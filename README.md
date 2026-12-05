@@ -173,6 +173,42 @@ print(matrix)
 
 text_1 と text_2 は類似、text_3 は完全に別。
 
+### Windowsで、予定外のレポートを比較前に止める
+
+予定本数だけでは、違うファイルを同じ本数選んだ場合に気づけません。
+比較用ファイルを選ぶ**前に**、対象の課題だけを含む正本フォルダから、PowerShellで予定一覧をローカルに作ります。
+以下は同じ文字コードの `.txt` 2〜30本用です。正本フォルダと保存先は自分の端末のパスに置き換えてください。
+
+```powershell
+$makePlan = @'
+import hashlib, json, pathlib, sys
+
+root, output = map(pathlib.Path, sys.argv[1:3])
+if not root.is_dir():
+    raise SystemExit('Authoritative folder not found.')
+files = sorted(f for f in root.glob('*.txt') if f.is_file())
+if not 2 <= len(files) <= 30:
+    raise SystemExit('Expected 2 to 30 reports in the authoritative folder.')
+fingerprints = [hashlib.sha256(f.read_bytes()).hexdigest() for f in files]
+with output.open('x', encoding='utf-8') as out:
+    json.dump(fingerprints, out)
+print(f'Fixed {len(files)} reports.')
+'@
+python -c $makePlan 'C:\採点\正本 提出' 'C:\採点\固定 予定.json'
+```
+
+JaPhraseを使えるPython環境で、表示件数を確かめてから比較用ファイルを別に選んで渡します。
+既に作った予定一覧を、比較用に選んだファイルから作り直さないでください。
+
+```powershell
+python -m japhrase.report_all_pairs --expected-roster 'C:\採点\固定 予定.json' 'C:\採点\比較用\A.txt' 'C:\採点\比較用\B.txt'
+```
+
+同じ本数でも内容が違えば比較前に停止します（終了コード2）。
+結果で資料を示すのは件数と匿名番号だけで、ファイル名・指紋・本文は出しません。
+予定JSONも教材・提出物と同じくローカルに保管してください。CLIは一覧を作成した時刻や正本自体の正しさは検証しません。
+入力がすべてCP932なら比較コマンドに `--encoding cp932` を足してください。文字コードを変換してバイトが変わったファイルは別物として扱います。
+
 ### 時系列で語彙の変化を追う
 
 章ごと・月ごとにテキストを並べて、語彙がどう変化しているか。
