@@ -104,6 +104,40 @@ class WordTests(unittest.TestCase):
             code, corrupt = run(["--skip-unsupported"])
             self.assertEqual((code, corrupt["completed_pairs"]), (2, 0))
 
+    def test_blank_word_body_can_be_set_aside_without_skipping_damage_or_size(self):
+        line = "身近な観測から問いを立てて別の条件でも同じ結果になるかを調べました。"
+        with tempfile.TemporaryDirectory() as root:
+            paths = [Path(root) / f"synthetic-{i}.docx" for i in range(3)]
+            for i in (0, 2):
+                paths[i].write_bytes(package(p(line)))
+
+            def run(flags, middle):
+                paths[1].write_bytes(middle)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status = word.main([*flags, *map(str, paths)])
+                self.assertNotIn("synthetic-", out.getvalue())
+                self.assertNotIn(line, out.getvalue())
+                return status, json.loads(out.getvalue())
+
+            for body in ("", p(" \u3000 ")):
+                rc, strict = run([], package(body))
+                self.assertEqual((rc, strict["completed_pairs"]), (2, 0))
+                self.assertEqual(strict["not_assessed"], [{"input": "R02", "reason": "empty_docx_body"}])
+                rc, partial = run(["--skip-unsupported", "--work-windows", "2"], package(body))
+                self.assertEqual((rc, partial["completed_pairs"]), (2, 1))
+                self.assertEqual(partial["not_assessed"], strict["not_assessed"])
+                self.assertEqual(partial["remaining_pairs"], [["R01", "R02"], ["R02", "R03"]])
+                self.assertEqual([row["pair"] for row in partial["candidates"]], [["R01", "R03"]])
+
+            for data, reason in (
+                (package(p(" " * (word.core.MAX_BYTES + 1))), "docx_body_limit"),
+                (b"damaged zip", "invalid_or_unreadable_docx_input"),
+            ):
+                rc, result = run(["--skip-unsupported"], data)
+                self.assertEqual((rc, result["completed_pairs"], result["candidates"]), (2, 0, []))
+                self.assertEqual(result["not_assessed"], [{"input": "R02", "reason": reason}])
+
     def test_mixed_compares_across_formats_with_template_and_stable_ids(self):
         common = "提出のときは以下の課題について自分の言葉で十分に説明してください。"
         answer = "身近な観測から問いを立てて別の条件でも同じ結果になるかを調べました。"
