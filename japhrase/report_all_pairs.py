@@ -8,7 +8,7 @@ A conservative size bound may stop early; remaining pairs are not cleared.
 --work-windows 100 explicitly permits up to 100 consecutive bounded windows
 in the same invocation, with identical in-memory inputs and one 50-item cap.
 It does not continue past a pair the comparison itself cannot finish.
-No report contents, filenames, or plagiarism verdicts are returned.
+Use --expected-reports N with the independently planned count to catch omitted\nfiles before scanning. A matching count does not verify document membership.\nNo report contents, filenames, or plagiarism verdicts are returned.
 """
 import argparse
 import json
@@ -88,6 +88,8 @@ def scan_pairs(reports, plan, *, threshold=.90, exclusions=(), start=0, work_win
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+")
+    parser.add_argument("--expected-reports", type=int, metavar="N",
+                        help="independently planned report count (2–30)")
     parser.add_argument("--threshold", type=float, default=.90)
     parser.add_argument("--exclude", help="local template file")
     parser.add_argument("--encoding", default="utf-8-sig", metavar="{utf-8-sig,cp932}")
@@ -96,9 +98,14 @@ def main(argv=None):
                         help=f"explicitly run up to N bounded windows (1–{MAX_WORK_WINDOWS})")
     args = parser.parse_args(argv)
     outcome = new_result([])
+    reports = []
     try:
-        plan = plan_pairs(len(args.files))
+        expected = args.expected_reports
+        plan = plan_pairs(len(args.files) if expected is None else expected)
         outcome = new_result(plan)
+        if expected is not None and expected != len(args.files):
+            outcome["not_assessed"].append({"reason": "report_count_mismatch"})
+            return finish(outcome, args, reports)
         if not math.isfinite(args.threshold) or not .5 <= args.threshold <= 1:
             raise ValueError("invalid_threshold")
         if args.encoding not in ("utf-8-sig", "cp932"):
@@ -107,8 +114,9 @@ def main(argv=None):
             raise ValueError("invalid_work_windows")
         start = plan.index(tuple(sorted(args.from_pair))) if args.from_pair else 0
         identities = {}
-        reports = [core.read_text(path, identities=identities, position=f"R{i:02}",
-                                  encoding=args.encoding) for i, path in enumerate(args.files, 1)]
+        for i, path in enumerate(args.files, 1):
+            reports.append(core.read_text(path, identities=identities, position=f"R{i:02}",
+                                          encoding=args.encoding))
         exclusions = (core.read_text(args.exclude, position="exclusions", encoding=args.encoding)
                       .splitlines() if args.exclude else ())
         outcome = scan_pairs(reports, plan, threshold=args.threshold, exclusions=exclusions, start=start,
@@ -120,6 +128,13 @@ def main(argv=None):
                                         "encoding": exc.encoding})
     except (OSError, ValueError):
         outcome["not_assessed"].append({"reason": "invalid_or_unreadable_input"})
+    return finish(outcome, args, reports)
+
+
+def finish(outcome, args, reports):
+    if args.expected_reports is not None:
+        outcome["report_counts"] = {"planned": args.expected_reports,
+                                    "provided": len(args.files), "accepted": len(reports)}
     print(json.dumps(outcome, ensure_ascii=False))
     return 2 if outcome["remaining_pairs"] or outcome["not_assessed"] else 0
 
