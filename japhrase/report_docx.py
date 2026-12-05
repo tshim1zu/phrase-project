@@ -10,8 +10,13 @@ checks the entire batch is declined by default. --skip-unsupported also sets
 aside Word reports with empty or whitespace-only body text, leaving their pairs
 unassessed. Oversize and damaged inputs still stop the batch. Metadata and style
 definitions are never compared. Verify any candidate in the original document.
+--expected-roster PLAN verifies the original local bytes of every input against an
+independently prepared JSON array of SHA-256 digests before parsing or skipping.
+The bounded input bytes are retained in memory and are not reopened.
 """
 import argparse
+from collections import Counter
+import hashlib
 import io
 import json
 import math
@@ -36,6 +41,12 @@ MAX_PART = 1024 * 1024
 
 class WordInput(ValueError):
     pass
+
+
+class WordRosterError(ValueError):
+    def __init__(self, reason, **counts):
+        self.note = {"reason": reason, **counts}
+        super().__init__(reason)
 
 
 def _xml(archive, name):
@@ -107,25 +118,42 @@ def paragraphs(raw):
     return text
 
 
-def read_word(path, seen, position):
+def read_input_bytes(path, seen, position, *, is_word):
+    limit = MAX_PACKAGE if is_word else core.MAX_BYTES
+    error = "invalid_or_oversize_docx" if is_word else "invalid_or_oversize_text"
     with open(path, "rb") as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_PACKAGE:
-            raise WordInput("invalid_or_oversize_docx")
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or (is_word and not info.st_size)):
+            raise WordInput(error)
         key = (info.st_dev, info.st_ino)
         if info.st_ino and key in seen:
-            raise WordInput("duplicate_report_file")
+            if is_word:
+                raise WordInput("duplicate_report_file")
+            raise core.DuplicateReport(seen[key], position)
         if info.st_ino:
             seen[key] = position
-        raw = handle.read(MAX_PACKAGE+1)
-    if len(raw) > MAX_PACKAGE:
-        raise WordInput("invalid_or_oversize_docx")
-    return paragraphs(raw)
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise WordInput(error)
+    return raw
+
+
+def read_word(path, seen, position):
+    return paragraphs(read_input_bytes(path, seen, position, is_word=True))
+
+
+def input_suffix(path, mixed):
+    suffix = Path(path).suffix.lower() if mixed else ".docx"
+    if suffix not in (".docx", ".txt"):
+        raise WordInput("unsupported_file_extension")
+    return suffix
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+")
+    parser.add_argument("--expected-roster", metavar="PLAN", help="local predeclared JSON array of SHA-256 strings")
     parser.add_argument("--threshold", type=float, default=.90)
     parser.add_argument("--exclude", help="UTF-8 plain text, one template line per line")
     parser.add_argument("--work-windows", type=int, default=1)
@@ -138,25 +166,53 @@ def main(argv=None):
     opts = parser.parse_args(argv)
     result = pairs.new_result([])
     position = "settings"
+    counts = None
     try:
-        plan = pairs.plan_pairs(len(opts.files))
+        roster = None
+        if opts.expected_roster is not None:
+            counts = {"planned": None, "provided": len(opts.files), "fingerprinted": 0}
+            try:
+                roster = pairs.read_roster(opts.expected_roster)
+            except (OSError, ValueError):
+                raise WordRosterError("invalid_or_unreadable_roster") from None
+            counts["planned"] = len(roster)
+        plan = pairs.plan_pairs(len(opts.files) if roster is None else len(roster))
         result = pairs.new_result(plan)
+        if roster is not None and len(roster) != len(opts.files):
+            raise WordRosterError("report_count_mismatch")
         if (not math.isfinite(opts.threshold) or not .5 <= opts.threshold <= 1
                 or not 1 <= opts.work_windows <= pairs.MAX_WORK_WINDOWS
                 or (not opts.mixed and opts.text_encoding != "utf-8-sig")):
             raise WordInput("invalid_settings")
         reports, ids, rejected, seen = [], [], [], {}
+        snapshots = None
+        if roster is not None:
+            # Compare the entire planned multiset before parsing or honoring
+            # --skip-unsupported. No path is reopened for later extraction.
+            snapshots, actual = [], Counter()
+            for i, path in enumerate(opts.files, 1):
+                position = f"R{i:02}"
+                suffix = input_suffix(path, opts.mixed)
+                raw = read_input_bytes(path, seen, position, is_word=suffix == ".docx")
+                snapshots.append((suffix, raw))
+                actual[hashlib.sha256(raw).hexdigest()] += 1
+                counts["fingerprinted"] += 1
+            planned = Counter(roster)
+            if actual != planned:
+                raise WordRosterError("roster_mismatch", missing_count=sum((planned - actual).values()),
+                                      unexpected_count=sum((actual - planned).values()))
         for i, path in enumerate(opts.files, 1):
             position = f"R{i:02}"
             try:
-                suffix = Path(path).suffix.lower() if opts.mixed else ".docx"
-                if suffix == ".txt":
+                if snapshots is not None:
+                    suffix, raw = snapshots[i - 1]
+                    report = (paragraphs(raw) if suffix == ".docx"
+                              else raw.decode(opts.text_encoding, errors="strict"))
+                elif input_suffix(path, opts.mixed) == ".txt":
                     report = core.read_text(path, identities=seen, position=position,
                                             encoding=opts.text_encoding)
-                elif suffix == ".docx":
-                    report = read_word(path, seen, position)
                 else:
-                    raise WordInput("unsupported_file_extension")
+                    report = read_word(path, seen, position)
                 reports.append(report)
                 ids.append(position)
             except WordInput as exc:
@@ -196,6 +252,8 @@ def main(argv=None):
                         result[key].append(item)
                 if "work_windows" in partial:
                     result["work_windows"] = partial["work_windows"]
+    except WordRosterError as exc:
+        result["not_assessed"].append(exc.note)
     except core.DuplicateReport as exc:
         result["not_assessed"].append({"reason": "duplicate_report_file", "inputs": exc.positions})
     except WordInput as exc:
@@ -206,6 +264,8 @@ def main(argv=None):
     result["scope"] = (("utf8_plain_text_and_word_body_lines_only" if opts.text_encoding == "utf-8-sig"
                         else "cp932_plain_text_and_word_body_lines_only") if opts.mixed
                        else "plain_body_paragraphs_and_manual_breaks_only")
+    if counts is not None:
+        result["roster_counts"] = counts
     print(json.dumps(result, ensure_ascii=False))
     return 2 if result["remaining_pairs"] or result["not_assessed"] else 0
 
