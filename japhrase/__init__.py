@@ -104,7 +104,12 @@ from .streaming_processor import (
     StreamingAnalyzer
 )
 # Incremental state
-from .incremental import IncrementalPhraseState
+from .incremental import (
+    IncrementalAnalyzer,
+    IncrementalPhraseState,
+    PhraseRecord,
+    TextResult,
+)
 # Phase B: 自動インサイト生成
 from .insight_generator import (
     InsightGenerator,
@@ -250,6 +255,10 @@ __all__ = [
     'IncrementalAggregator',
     'StreamingAnalyzer',
     'IncrementalPhraseState',
+    # 逐次テキスト解析
+    'IncrementalAnalyzer',
+    'PhraseRecord',
+    'TextResult',
     # Phase B: インサイト生成
     'InsightGenerator',
     'Insight',

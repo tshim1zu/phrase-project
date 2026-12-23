@@ -111,3 +111,54 @@ def get_tokenizer(lang: str = "ja", **kwargs):
         raise ValueError(
             f"未対応の言語: '{lang}'。'ja' または 'en' を指定してください。"
         )
+
+
+class MixedTokenizer:
+    """日本語と英語が混ざった文章: かな・漢字は1文字、英数字などは1語を1単位にする
+
+    PhraseExtracter 用の clean/tokenize/join と違い、句読点や記号を「またがない境目」として
+    扱い、もとの文章のどこにあったかを保ったまま返す（逐次解析が区切りをもとの文章に戻すため）。
+    """
+
+    # かな・カナ（中黒「・」は記号なので外す）・漢字・踊り字など、1文字ずつ数える文字
+    _CJK = (
+        "\u3005-\u3007\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff"
+        "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
+        "\U00020000-\U0003ffff"
+    )
+    _CJK_RE = re.compile("[" + _CJK + "]")
+    _TOKEN_RE = re.compile(
+        "(?P<cjk>[" + _CJK + "])"
+        "|(?P<word>[^\\W_" + _CJK + "](?:['’-]?[^\\W_" + _CJK + "]|[\u0300-\u036f])*)"
+    )
+    _KEY_RE = re.compile("[" + _CJK + "]|[^\\s" + _CJK + "]+")
+
+    def runs(self, text: str):
+        """記号や改行をまたがない連なりごとに (単位の列, もとの文章での位置の列) を返す。
+
+        英単語どうしは空白1つ以上を挟んで隣り合うとみなす。それ以外の空白・記号は境目。
+        """
+        units, spans, prev_word = [], [], False
+        for m in self._TOKEN_RE.finditer(text):
+            is_word = m.lastgroup == "word"
+            if units:
+                gap = text[spans[-1][1]:m.start()]
+                joined = not gap or (
+                    prev_word and is_word and gap.isspace() and "\n" not in gap and "\r" not in gap
+                )
+                if not joined:
+                    yield units, spans
+                    units, spans = [], []
+            units.append(m.group().lower() if is_word else m.group())
+            spans.append(m.span())
+            prev_word = is_word
+        if units:
+            yield units, spans
+
+    def is_word(self, unit: str) -> bool:
+        """英数字などの語か（かな・漢字の1文字でないか）。"""
+        return self._CJK_RE.match(unit) is None
+
+    def split_key(self, phrase: str) -> List[str]:
+        """フレーズの文字列を単位の列に戻す。"""
+        return self._KEY_RE.findall(phrase)

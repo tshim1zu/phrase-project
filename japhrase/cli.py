@@ -5,6 +5,7 @@ CLIから各種分析機能を実行するメインエントリーポイント
 """
 
 import click
+import codecs
 import sys
 from pathlib import Path
 from typing import Optional, List
@@ -12,7 +13,7 @@ import logging
 import pandas as pd
 
 from .extracter import PhraseExtracter, PRESETS
-from .incremental import IncrementalPhraseState
+from .incremental import IncrementalAnalyzer, IncrementalPhraseState
 from .stats_utils import (
     compute_stats_data,
     flatten_stats_for_csv,
@@ -1445,6 +1446,139 @@ def corpus_terms(extra_paths, globs, chunk_by, lines_per_chunk, line_regex, min_
         click.echo(shown.to_string(index=False))
         for r in vrows[:50]:
             click.echo(f"{r['kind']}	{r['a']}({r['freq_a']})	{r['b']}({r['freq_b']})	co={r['cooccur_chunks']}")
+
+
+# ===== コマンド: stream =====
+def _read_lines(input_file: str):
+    """ファイル（"-" なら標準入力）を1行ずつ返す。全部を読み込んでからは始めない。"""
+    if input_file == '-':
+        handle, encoding = sys.stdin.buffer, 'utf-8'
+    else:
+        handle = open(input_file, 'rb')
+        head = handle.read(65536)
+        handle.seek(0)
+        try:
+            # 途中で切れた最後の1文字は誤りとみなさない
+            codecs.getincrementaldecoder('utf-8')().decode(head)
+            encoding = 'utf-8'
+        except UnicodeDecodeError:
+            encoding = 'cp932'
+        if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            handle.close()
+            raise ValueError('UTF-16 のファイルは読めません。UTF-8 で保存し直してください')
+    try:
+        for number, raw in enumerate(handle, 1):
+            line = raw.decode(encoding, errors='replace').rstrip('\r\n')
+            yield number, line.lstrip('\ufeff') if number == 1 else line
+    finally:
+        if input_file != '-':
+            handle.close()
+
+
+def _echo_result(text: str) -> None:
+    """結果を1行出す。画面以外へは UTF-8 で出す（絵文字などで止まらないように）。"""
+    if sys.stdout.isatty():
+        click.echo(text)
+    else:
+        click.echo(text.encode('utf-8', errors='replace'))
+
+
+@cli.command()
+@click.argument('input_file', type=click.Path(exists=True, dir_okay=False, allow_dash=True), default='-')
+@click.option('--format', 'output_format', type=click.Choice(['text', 'jsonl']), default='text',
+              help='出力形式: text=タブ区切り, jsonl=1行1つのJSON')
+@click.option('--state-path', type=click.Path(dir_okay=False), help='覚えた中身の保存先 (JSON)')
+@click.option('--resume', is_flag=True, help='保存先があれば続きから始める（同じファイルは読んだ行の次から）')
+@click.option('--save-every', type=click.IntRange(min=0), default=0,
+              help='この行数ごとにも保存する（0=終わりにだけ保存）')
+@click.option('--min-count', type=int, default=None, help='言葉と認める最小の回数（既定 3）')
+@click.option('--max-length', type=int, default=None, help='言葉の最大の長さ。日本語は文字、英語は単語（既定 12）')
+@click.option('--max-entries', type=int, default=None, help='覚える数の上限（既定 300000、0=上限なし）')
+@click.option('--top', type=click.IntRange(min=0), default=0, help='最後に、覚えた言葉を上位N件出す')
+def stream(input_file, output_format, state_path, resume, save_every, min_count, max_length, max_entries, top):
+    """
+    1行ずつ読み、1行ずつ結果を出す（逐次テキスト解析）
+
+    INPUT_FILE を省くか - にすると標準入力（UTF-8）から読みます。空の行は飛ばします。
+
+    text 形式の列: 行番号、予想外さ（ビット）、区切り、新しい言葉、急に増えた言葉
+
+    使用例:
+    \b
+      japhrase stream log.txt
+      japhrase stream log.txt --state-path state.json --resume
+      japhrase stream log.txt --format jsonl --top 20
+    """
+    import json as _json
+    given = {k: v for k, v in (('min_count', min_count), ('max_length', max_length),
+                               ('max_entries', max_entries)) if v is not None}
+    try:
+        if save_every and not state_path:
+            raise ValueError('--save-every には --state-path が必要です')
+        if resume and not state_path:
+            raise ValueError('--resume には --state-path が必要です')
+        if resume and Path(state_path).exists():
+            if given:
+                raise ValueError('続きから始めるときは --min-count / --max-length / --max-entries を変えられません')
+            analyzer = IncrementalAnalyzer.load(state_path)
+        else:
+            if given.get('max_entries') == 0:
+                given['max_entries'] = None
+            analyzer = IncrementalAnalyzer(**given)
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        click.echo(f"❌ エラー: {e}", err=True)
+        sys.exit(1)
+
+    source = None if input_file == '-' else str(Path(input_file).resolve())
+    done = analyzer.sources.get(source, 0) if source else 0
+    if done:
+        click.echo(f"続きから: {done} 行目までは読んであるので、{done + 1} 行目から読みます", err=True)
+    failed = None
+    since_save = 0
+    try:
+        for number, line in _read_lines(input_file):
+            if number <= done:
+                continue
+            if line.strip():
+                result = analyzer.add(line)
+                if source:
+                    analyzer.sources[source] = number
+                if output_format == 'jsonl':
+                    _echo_result(_json.dumps({'line': number, **result.to_dict()}, ensure_ascii=False))
+                else:
+                    _echo_result('\t'.join([
+                        str(number), f'{result.surprise:.1f}', ' / '.join(result.segments),
+                        '新: ' + ', '.join(f'{p.phrase}({p.count})' for p in result.new_phrases)
+                        if result.new_phrases else '',
+                        '増: ' + ', '.join(f'{p.phrase}({p.count})' for p in result.rising)
+                        if result.rising else '',
+                    ]).rstrip('\t'))
+            elif source:
+                analyzer.sources[source] = number
+            since_save += 1
+            if save_every and since_save >= save_every:
+                analyzer.save(state_path)
+                since_save = 0
+        if top:
+            records = analyzer.phrases(top)
+            if output_format == 'jsonl':
+                _echo_result(_json.dumps({'phrases': [vars(p) for p in records]}, ensure_ascii=False))
+            else:
+                for p in records:
+                    _echo_result(f'{p.phrase}\t{p.count}\t誤差 {p.error} 以下')
+    except KeyboardInterrupt:
+        failed = '途中で止めました'
+    except (OSError, ValueError) as e:
+        failed = f'エラー: {e}'
+    if state_path:
+        analyzer.save(state_path)
+    memory = analyzer.memory()
+    click.echo(
+        f"読んだ文章 {memory['texts']}、覚えている数 {memory['entries']}、"
+        f"忘れたことによる回数の誤差は最大 {memory['max_count_error']}", err=True)
+    if failed:
+        click.echo(f"❌ {failed}", err=True)
+        sys.exit(1)
 
 
 def main():

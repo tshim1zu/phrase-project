@@ -711,6 +711,8 @@ class PhraseExtracter:
 
     def remove_similar(self, df_tmp: pd.DataFrame) -> pd.DataFrame:
         """類似度を計算して独自性のあるフレーズのみを残す"""
+        phrases = df_tmp[self.clm_seqchar].tolist()
+
         def get_originality(i):
             """Calculate maximum similarity of phrase at index i with earlier phrases.
             
@@ -720,10 +722,14 @@ class PhraseExtracter:
             Returns:
                 Float value representing maximum similarity with preceding phrases.
             """
-            phrase = df_tmp.loc[i, self.clm_seqchar]
+            phrase = phrases[i]
+            length = len(phrase)
             max_similarity = 0.0
-            for j in range(i):
-                phrase_above = df_tmp.loc[j, self.clm_seqchar]
+            for phrase_above in phrases[:i]:
+                # 類似度は「短い方の長さ / 長い方の長さ」を超えないので、届かない組は比べない
+                other = len(phrase_above)
+                if min(length, other) <= max_similarity * max(length, other):
+                    continue
                 sim = self.similarity(phrase, phrase_above)
                 max_similarity = max(sim, max_similarity)
             return 1 - max_similarity

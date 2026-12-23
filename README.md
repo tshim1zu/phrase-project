@@ -245,6 +245,52 @@ result = ta.analyze_series([ch1, ch2, ch3], labels=["1章", "2章", "3章"])
 print(f"語彙飽和度: {result['vocab_saturation']:.2f}")
 ```
 
+### 文章を1つずつ読みながら解析する（逐次解析）
+
+全部の文章を集めてから数えるのではなく、1つ読むたびに結果を返しながら覚えていく。ログ・投稿・アンケートのように後から増えていく文章に向く。
+
+```python
+from japhrase import IncrementalAnalyzer
+
+a = IncrementalAnalyzer()
+for text in ["図書館の返却期限は二週間です。", "返却期限を過ぎた本は受付に出す。",
+             "町の図書館で本を借りた。", "返却期限が近い本を読む。", "明日の返却期限は図書館で確かめる。"]:
+    r = a.add(text)
+    print(f"{r.surprise:4.1f}", " / ".join(r.segments), "｜新:", [p.phrase for p in r.new_phrases])
+
+a.save("state.json")                      # 途中で保存して、
+a = IncrementalAnalyzer.load("state.json")  # 続きから読める
+print([(p.phrase, p.count) for p in a.phrases(top=5)])
+```
+
+```
+13.3 図書館の / 返却期限は / 二週間です ｜新: []
+11.5 返却期限を / 過ぎた / 本は / 受付に / 出す ｜新: []
+ 8.4 町の / 図書館で / 本を / 借りた ｜新: []
+10.3 返却期限 / が / 近い / 本を / 読む ｜新: ['返却期限']
+ 8.6 明日 / の / 返却期限 / は / 図書館で / 確かめる ｜新: ['図書館']
+[('返却期限', 4), ('図書館', 3)]
+```
+
+| 結果 | 意味 |
+|------|------|
+| `segments` | その文章を読む**前**に覚えていたことで区切ったもの。読むほど良くなる |
+| `new_phrases` | この文章で初めて言葉と認めたもの（既定は3回以上で、前後に来る物がばらつくもの） |
+| `rising` | ふだんの割合より急に増えたもの |
+| `surprise` | その文章の予想外さ（1文字・1単語あたりのビット数。大きいほど見慣れない） |
+
+- 1つずつ渡しても、`add_many` でまとめて渡しても、途中で保存して続けても、読む順が同じなら結果は同じ。
+- 日本語は1文字、英語は1語を単位に数えるので、混ざった文章もそのまま渡せる。
+- 覚える数には上限がある（`max_entries`、既定30万、メモリは約90MB）。超えると回数の少ない物から忘れ、数え落としの上限を各フレーズの `error` と `a.memory()["max_count_error"]` に出す。上限をなくすなら `max_entries=None`。
+- 区切りは統計と字種（漢字・ひらがな・カタカナ）だけの推定で、活用語尾や助詞は間違える（上の「返却期限は」など）。手で区切った自作の64文（`tests/fixtures/segmentation_gold.txt`）のうち、設定選びに使わなかった32文で測った切れ目の F1 は 0.88。同じ文で `TextSegmenter` は設定を最も良く選んで 0.46、全部の文字・単語の間で切ると 0.65（日本語の文だけなら順に 0.89・0.59・0.62）。ほかの話題の文章を先に4,000行読ませた後では 0.85〜0.86。小さな見本での値なので、手元の文章で確かめてから使う。
+
+コマンドでは、1行ずつ読んで1行ずつ結果を出す。`--resume` は前回読んだ行の次から始める。
+
+```bash
+japhrase stream log.txt --state-path state.json --resume --top 10
+japhrase stream log.txt --format jsonl
+```
+
 ### 大きなコーパスを塊に分けて、塊（講義・章）をまたぐ語を出す
 
 `PhraseExtractor.extract()` は候補フレーズを全部 DataFrame にして O(n²) の走査をするので、数百KBを超える文章をまとめて渡すと終わらない（台本1冊 約9,000字で125秒、その97秒は `hold_higherrank`、28秒は `remove_similar`、n-gram の列挙と数え上げは合計0.5秒未満）。大きなコーパスは `ChunkedPhraseExtractor` で塊（本・章・N行）ごとに数えて統合する。長さ k の n-gram は「前半と後半（長さ k-1）が全体で生き残ったもの」だけを数える（Apriori 法。回数も出る塊の数も部分文字列ほど大きいので枝刈りは厳密）。塊の順序に依存せず結果は決定的で、塊ごとの途中結果は `cache_dir` に保存される（中断しても続きから。塊の本文やパラメータが変わると作り直す）。
@@ -511,6 +557,7 @@ pe = PhraseExtractor(
 japhrase --help           # コマンド一覧
 japhrase extract --help   # フレーズ抽出
 japhrase check --help     # 文書品質チェック
+japhrase stream --help    # 1行ずつ読んで解析（逐次解析）
 ```
 
 ## help() で調べる
@@ -602,6 +649,7 @@ N-grams find recurring sequences. PMI (pointwise mutual information) filters out
 | Feature | What it does |
 |---------|-------------|
 | **PhraseExtractor** | Phrase/keyword extraction |
+| **IncrementalAnalyzer** | One text at a time: segments, new & rising phrases, bounded memory |
 | **StylometryAnalyzer** | Vocabulary richness (Hapax ratio, MATTR, Simpson's D) |
 | **ComplexityAnalyzer** | Text complexity (compression ratio, information rate) |
 | **DistributionComparator** | Compare vocabulary between two texts (JSD, keyness) |

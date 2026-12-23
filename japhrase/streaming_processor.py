@@ -2,15 +2,56 @@
 """
 ストリーミング・インクリメンタル処理
 
-大規模テキスト（100GB+）をメモリ効率的に処理
+文章を塊で受け取り、PhraseExtracter と同じ数え方・同じ絞り込みでフレーズを出す。
+数えるのは sequential.SequentialStatistics（1文ごとの差分）で、絞り込みは結果を求められたときに
+累積した回数へ1回だけ行う。そのため、塊の切り方で結果は変わらない。
+
+1つの文章ごとに区切り・新しい言葉・急に増えた言葉が要るなら incremental.IncrementalAnalyzer を使う。
 """
 
 import logging
 from typing import List, Dict, Tuple, Optional, Generator
-from collections import defaultdict, Counter
 import pandas as pd
 
+from .extracter import PhraseExtracter
+from .sequential import SequentialStatistics
+
 logger = logging.getLogger(__name__)
+
+
+class _AccumulatingExtracter(PhraseExtracter):
+    """数えた回数を貯めておき、PhraseExtracter の絞り込みを累積した回数にかける。"""
+
+    def __init__(self, max_entries: Optional[int] = None, **kwargs):
+        super().__init__(verbose=0, doc_freq=False, **kwargs)
+        self.statistics = SequentialStatistics(self.max_length, max_entries)
+
+    def get_dfphrase(self, sentences) -> pd.DataFrame:
+        """文章を文に分けて数えるだけにする（絞り込みは current で行う）。"""
+        tok = self._tokenizer
+        for batch in self.gen_sentences([str(text) for text in sentences]):
+            for sentence in batch:
+                chars = tok.tokenize(tok.clean(str(sentence), self.removes))
+                size = len(chars)
+                self.statistics.add([(tok.join(chars), range(size), range(1, size + 1))])
+        return pd.DataFrame()
+
+    def counts(self) -> Dict[str, int]:
+        """min_length 以上のフレーズの累積回数（全文をまとめて数えたときと同じ並び）。"""
+        found = [(e.first, e.n, phrase, e.count)
+                 for phrase, e in self.statistics.entries.items() if e.n >= self.min_length]
+        found.sort(key=lambda item: item[:2])
+        return {phrase: count for _, _, phrase, count in found}
+
+    def make_ngrampieces(self, sentences):
+        return self.counts()
+
+    def current(self) -> pd.DataFrame:
+        """累積した回数から、いまの結果を出す。"""
+        df = self.find_uniques([])
+        if len(df) and self.threshold_originality > 0:
+            df = self.remove_similar(df.reset_index(drop=True))
+        return df
 
 
 class StreamingPhraseExtracter:
@@ -22,6 +63,7 @@ class StreamingPhraseExtracter:
         min_length: int = 1,
         max_length: int = 10,
         raise_on_chunk_error: bool = False,
+        max_entries: Optional[int] = None,
     ):
         """
         Parameters:
@@ -32,6 +74,8 @@ class StreamingPhraseExtracter:
                 Falseの場合は失敗したチャンクをスキップして続行するが、
                 self.failed_chunks / get_statistics()['failed_chunks'] で
                 何行が黙って失われたかを追跡できる。
+            max_entries: 覚えるフレーズの数の上限（None なら忘れない）。上限があるとき、
+                回数の数え落としの上限は get_statistics()['max_count_error'] に出る。
         """
         self.min_count = min_count
         self.min_length = min_length
@@ -39,42 +83,43 @@ class StreamingPhraseExtracter:
         self.raise_on_chunk_error = raise_on_chunk_error
 
         # ストリーミング状態
-        self.phrase_counter = defaultdict(int)
+        self._extracter = _AccumulatingExtracter(
+            max_entries=max_entries, min_count=min_count,
+            min_length=min_length, max_length=max_length,
+        )
         self.total_texts = 0
         self.chunks_processed = 0
         # 処理に失敗したチャンクの記録（黙って欠落させないため）
         self.failed_chunks: List[Dict] = []
 
-    def add_chunk(self, texts: List[str]) -> Tuple[pd.DataFrame, Dict]:
+    @property
+    def phrase_counter(self) -> Dict[str, int]:
+        """絞り込む前の、全フレーズの累積回数（読み取り用の写し）"""
+        return self._extracter.counts()
+
+    def add_chunk(self, texts: List[str], return_results: bool = True) -> Tuple[pd.DataFrame, Dict]:
         """
         新しいテキストチャンク（例：1000行）を追加
 
         Parameters:
             texts: テキストリスト
+            return_results: False なら途中の結果を計算せず、空の DataFrame を返す。
+                途中の結果はフレーズが増えるほど時間がかかるので、最後にだけ要るときに使う。
 
         Returns:
             (現在のフレーズ結果DataFrame, 処理統計)
         """
-        from .extracter import PhraseExtracter
-
         chunk_index = self.chunks_processed
         chunk_failed = False
         chunk_error = None
 
-        # フレーズを抽出（ここから import されているはずなので使用）
         try:
-            extractor = PhraseExtracter(
-                min_count=1,  # 一時的に1でカウント
-                min_length=self.min_length,
-                max_length=self.max_length,
-                verbose=0
-            )
-            df_chunk = extractor.extract(texts)
+            if len(texts):
+                self._extracter.extract(list(texts))
         except Exception as e:
             if self.raise_on_chunk_error:
                 raise
             logger.warning(f"チャンク処理エラー（{len(texts)}行が失われました）: {e}")
-            df_chunk = pd.DataFrame()
             chunk_failed = True
             chunk_error = str(e)
             self.failed_chunks.append({
@@ -83,16 +128,6 @@ class StreamingPhraseExtracter:
                 'error': chunk_error,
             })
 
-        if df_chunk is not None and not df_chunk.empty:
-            phrase_col = 'seqchar' if 'seqchar' in df_chunk.columns else 'phrase'
-            freq_col = 'freq' if 'freq' in df_chunk.columns else 'frequency'
-
-            # フレーズカウンターを更新
-            for idx, row in df_chunk.iterrows():
-                phrase = row[phrase_col]
-                freq = row[freq_col]
-                self.phrase_counter[phrase] += freq
-
         # 処理統計
         self.total_texts += len(texts)
         self.chunks_processed += 1
@@ -100,7 +135,7 @@ class StreamingPhraseExtracter:
         stats = {
             'total_texts': self.total_texts,
             'chunks_processed': self.chunks_processed,
-            'unique_phrases': len(self.phrase_counter),
+            'unique_phrases': self._unique_phrases(),
             'chunk_size': len(texts),
             'chunk_failed': chunk_failed,
             'chunk_error': chunk_error,
@@ -115,10 +150,18 @@ class StreamingPhraseExtracter:
             logger.info(
                 f"チャンク {self.chunks_processed} 処理完了: "
                 f"テキスト {len(texts)} 行, "
-                f"ユニークフレーズ {len(self.phrase_counter)} 個"
+                f"ユニークフレーズ {stats['unique_phrases']} 個"
             )
 
-        return self.get_current_results(), stats
+        results = self.get_current_results() if return_results else self._empty_results()
+        return results, stats
+
+    def _unique_phrases(self) -> int:
+        return sum(1 for e in self._extracter.statistics.entries.values() if e.n >= self.min_length)
+
+    @staticmethod
+    def _empty_results() -> pd.DataFrame:
+        return pd.DataFrame(columns=['seqchar', 'freq'])
 
     def get_current_results(self, top_k: Optional[int] = None) -> pd.DataFrame:
         """
@@ -130,24 +173,12 @@ class StreamingPhraseExtracter:
         Returns:
             フレーズDataFrame
         """
-        # min_count でフィルタ
-        filtered = {
-            phrase: count
-            for phrase, count in self.phrase_counter.items()
-            if count >= self.min_count
-        }
-
-        if not filtered:
-            return pd.DataFrame(columns=['seqchar', 'freq'])
-
-        # DataFrame に変換
-        df = pd.DataFrame([
-            {'seqchar': phrase, 'freq': count}
-            for phrase, count in filtered.items()
-        ])
+        df = self._extracter.current()
+        if not len(df):
+            return self._empty_results()
 
         # 頻度でソート
-        df = df.sort_values('freq', ascending=False)
+        df = df[['seqchar', 'freq']].sort_values('freq', ascending=False, kind='stable')
 
         if top_k is not None:
             df = df.head(top_k)
@@ -165,19 +196,20 @@ class StreamingPhraseExtracter:
         return {
             'total_texts': self.total_texts,
             'chunks_processed': self.chunks_processed,
-            'unique_phrases': len(self.phrase_counter),
+            'unique_phrases': self._unique_phrases(),
             'total_phrase_count': total_count,
             'avg_chunk_size': self.total_texts / self.chunks_processed if self.chunks_processed > 0 else 0,
             'failed_chunks': len(self.failed_chunks),
             'failed_chunk_details': list(self.failed_chunks),
+            'max_count_error': self._extracter.statistics.floor,
         }
 
     def memory_estimate(self) -> Dict:
         """メモリ使用量の推定"""
-        # Counter のメモリ: フレーズ * (50 + フレーズ長)
+        # 1フレーズあたり、数字の組と辞書で約 300 バイト（Python 3.13 での実測）+ 文字列
         phrase_memory = sum(
-            50 + len(phrase)
-            for phrase in self.phrase_counter.keys()
+            300 + 2 * len(phrase)
+            for phrase in self._extracter.statistics.entries
         ) / (1024 * 1024)  # MB
 
         return {
@@ -307,7 +339,8 @@ class StreamingAnalyzer:
 
         for chunk in self.reader.read_chunks():
             # チャンクを処理
-            df_results, chunk_stats = self.extractor.add_chunk(chunk)
+            df_results, chunk_stats = self.extractor.add_chunk(
+                chunk, return_results=callback is not None)
 
             # コールバック実行
             if callback:

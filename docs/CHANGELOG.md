@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `IncrementalAnalyzer` and the `japhrase stream` command: read running text
+  one document at a time. Each `add(text)` returns the text segmented with what
+  was learned *before* it, the phrases recognised for the first time, the
+  phrases rising above their usual rate, and how surprising the text was; then
+  the statistics are updated by the difference only. Feeding texts one by one,
+  in batches, or across `save()`/`load()` gives identical results. Memory is
+  bounded by `max_entries` (default 300,000 n-grams): rare entries are
+  forgotten, and the resulting undercount is bounded and reported
+  (`count <= true count <= count + error`). Japanese and English may be mixed.
+  `IncrementalAnalyzer.load()` also accepts files saved by
+  `IncrementalPhraseState`.
+- `StreamingPhraseExtracter(max_entries=...)`, `add_chunk(...,
+  return_results=False)`, and `max_count_error` in `get_statistics()`.
+
+### Changed
+- `StreamingPhraseExtracter` / `StreamingAnalyzer`: phrases were filtered inside
+  each chunk before their counts were added up, so results depended on the chunk
+  size (in a 30-line sample "機械学習" had 24 occurrences when passed at once, 15
+  in chunks of 5, and was missing when passed line by line). Counts are now
+  accumulated first and filtered once, so the result no longer depends on
+  chunking and equals `PhraseExtracter.extract()` on the whole text (up to its
+  5,000-sentence batch size). `phrase_counter` is now a read-only copy of the
+  unfiltered counts, so `unique_phrases` and `total_phrase_count` are larger
+  than before.
+- `PhraseExtracter.remove_similar()` skips comparisons that cannot change the
+  result. Output is unchanged.
+
 ### Fixed
 - `ContaminationScanner`/`japhrase.contamination` detectors: any detector
   exception was silently swallowed and treated as "0 anomalies" (clean) for
