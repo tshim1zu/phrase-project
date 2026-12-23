@@ -619,3 +619,7 @@ Pure math, no external AI. Python 3.8+.
 ## ライセンス
 
 MIT License — Takeshi SHIMIZU
+
+### 第三者の文章
+
+過去の版（v0.2.0 など）の `experiments/data/wikipedia_tech.txt` は、[日本語版ウィキペディア](https://ja.wikipedia.org/)の「人工知能」ほかの記事の本文を抜き出したものです。著作権は各記事の執筆者にあり、MIT ではなく [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja) で利用できます。執筆者は各記事の「履歴表示」で確かめられます。今の版には入っていません。
