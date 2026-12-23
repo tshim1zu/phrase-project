@@ -507,14 +507,35 @@ class PhraseExtracter:
         df = df.sort_values(by=[self.clm_knowns, self.clm_sc], ascending=False).reset_index()
 
         # ソート上位との重複のフラグを立て除外
-        dups = []
-        for i, row in df.iterrows():
-            flags = [(row[self.clm_seqchar] in higher_phrase)
-                     for higher_phrase in df.loc[:i-1, self.clm_seqchar].values]
-            dups.append(any(flags))
         if len(df):
-            df = df.loc[~np.array(dups)]
+            df = df.loc[~np.array(self._contained_in_earlier(df[self.clm_seqchar].tolist()))]
         return df
+
+    @staticmethod
+    def _contained_in_earlier(phrases: List[str]) -> List[bool]:
+        """各フレーズが、自分より前にあるどれかのフレーズに含まれているか
+
+        総当たりだと候補数の2乗の時間がかかる。前のフレーズの
+        部分文字列のうち、候補に実在するものだけを覚えておき、1回の参照で判定する。
+        """
+        candidates = set(phrases)
+        lengths = sorted({len(p) for p in candidates})
+        covered = set()
+        flags = []
+        for phrase in phrases:
+            if phrase in covered:
+                # 含んでいる側の部分文字列は登録済みなので、ここでは足さない
+                flags.append(True)
+                continue
+            flags.append(False)
+            for n in lengths:
+                if n > len(phrase):
+                    break
+                for start in range(len(phrase) - n + 1):
+                    piece = phrase[start:start + n]
+                    if piece in candidates:
+                        covered.add(piece)
+        return flags
 
     def exclude_unnecessary(self, df):
         """不要文字列を含むシーケンスを除外"""
