@@ -110,6 +110,12 @@ from .incremental import (
     PhraseRecord,
     TextResult,
 )
+from .incremental_overlap import (
+    IncrementalOverlapIndex,
+    AddReport,
+    PairOverlap,
+    SpanMatch,
+)
 # Phase B: 自動インサイト生成
 from .insight_generator import (
     InsightGenerator,
